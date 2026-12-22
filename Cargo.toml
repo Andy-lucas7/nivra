@@ -1,0 +1,29 @@
+[package]
+name = "nivra"
+description = "Desenha interfaces bonitas e leves no Windows: formas, texto, imagens e vidro com desfoque de verdade."
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Andy-lucas7/nivra"
+readme = "README.md"
+publish = false
+
+# wgpu 24, glyphon 0.8 e cosmic-text 0.12 andam juntos: mude os três ou nenhum.
+[dependencies]
+wgpu = "24"
+raw-window-handle = "0.6"
+bytemuck = { version = "1.21", features = ["derive"] }
+glyphon = "0.8"
+cosmic-text = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pollster = "0.4"
+
+[dev-dependencies]
+winit = "0.30"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
