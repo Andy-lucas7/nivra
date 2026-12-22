@@ -32,7 +32,7 @@ Para usar no seu projeto, coloque no `Cargo.toml`:
 
 ```toml
 [dependencies]
-nivra = { git = "https://github.com/Andy-lucas7/nivra", tag = "v0.1.0" }
+nivra = { git = "https://github.com/Andy-lucas7/nivra", tag = "v0.1.1" }
 ```
 
 O arquivo [`examples/ola.rs`](examples/ola.rs) é um app completo. Copie e vá mudando.

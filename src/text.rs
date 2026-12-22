@@ -852,6 +852,24 @@ fn stretch_slot(stretcher: Option<&mut (dyn GlyphStretcher + 'static)>, fonts: &
 /// Caixa de um texto sem GPU: `(largura, altura, linhas)` em px, com as fontes já presentes em
 /// `fonts`. Mesmo caminho de `TextSystem::update`. Para testes de layout e ferramentas.
 pub fn measure_unscaled(fonts: &mut FontSystem, spec: &TextSpec<'_>) -> (f32, f32, usize) {
+    let (_, size) = shape_unscaled(fonts, spec);
+    size
+}
+
+/// Fontes (faces) que os glifos do texto usam de verdade, sem repetição e na ordem em que aparecem.
+/// Para conferir se uma família foi encontrada ou se caiu na reserva.
+pub fn faces_used(fonts: &mut FontSystem, spec: &TextSpec<'_>) -> Vec<fontdb::ID> {
+    let (buffer, _) = shape_unscaled(fonts, &TextSpec { letter_spacing_em: 0.0, ..*spec });
+    let mut ids = Vec::new();
+    for g in buffer.layout_runs().flat_map(|r| r.glyphs.iter()) {
+        if !ids.contains(&g.font_id) {
+            ids.push(g.font_id);
+        }
+    }
+    ids
+}
+
+fn shape_unscaled(fonts: &mut FontSystem, spec: &TextSpec<'_>) -> (Buffer, (f32, f32, usize)) {
     let family = find_family(fonts.db(), spec.font_id);
     let (matched, weight, stretch, style) = match_face_attrs(fonts.db(), family.as_deref(), spec.weight);
     let name = matched.or(family);
@@ -876,7 +894,7 @@ pub fn measure_unscaled(fonts: &mut FontSystem, spec: &TextSpec<'_>) -> (f32, f3
             wrap_width: (spec.max_width_px >= 1.0).then_some(spec.max_width_px),
         },
     );
-    (w, h, (h / line_height).round().max(1.0) as usize)
+    (buffer, (w, h, (h / line_height).round().max(1.0) as usize))
 }
 
 fn round_up(value: u32, step: u32) -> u32 {
