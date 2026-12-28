@@ -263,3 +263,46 @@ fn reflexo_atravessa_o_card() {
     assert!(a[..99].iter().chain(&a[501..]).all(|&v| v == 0), "vazou do card");
     assert!(row(0.0).iter().chain(&row(1.0)).all(|&v| v < 8), "começa e termina fora do card");
 }
+
+/// O vidro sobre uma arte larga (fundo da biblioteca) sai igual com a arte reduzida. As medidas são
+/// as de 1080p divididas por três: desfoque de 28 px e arte de 1920×620.
+#[test]
+fn fundo_reduzido_igual_ao_inteiro() {
+    let path = std::env::temp_dir().join(format!("nivra-teste-fundo-{}.png", std::process::id()));
+    image::RgbImage::from_fn(640, 207, |x, y| {
+        let (u, v) = (x as f32 / 640.0, y as f32 / 207.0);
+        let edge = if (u * 7.0 + v * 2.0) as u32 % 2 == 0 { 210.0 } else { 30.0 };
+        let detail = if (x / 2 + y / 2) % 2 == 0 { 25.0 } else { 0.0 };
+        image::Rgb([(edge + detail) as u8, (v * 220.0 + detail) as u8, (u * 220.0) as u8])
+    })
+    .save(&path)
+    .unwrap();
+    let mut frames = Vec::new();
+    for whole in [true, false] {
+        let Some((mut r, mut s, out)) = screen() else { return };
+        loop {
+            r.begin(SIZE);
+            let mut p = r.back(1.0);
+            let ready = !whole || p.image(&path).is_some();
+            p.backdrop = p.image_backdrop(&path);
+            let done = ready && p.backdrop.is_some();
+            p.glass_plate(1, Rect::new(0.0, 0.0, 640.0, 360.0), 0.0, GlassLook { blur: 28.0 / 3.0, ..Default::default() });
+            r.finish();
+            r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        frames.push((out.lock().unwrap().clone(), r.images.bytes()));
+    }
+    let _ = std::fs::remove_file(&path);
+    let [(a, big), (b, small)] = &frames[..] else { unreachable!() };
+    let off: Vec<u8> = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).collect();
+    let mean = off.iter().map(|d| f64::from(*d)).sum::<f64>() / off.len() as f64;
+    let worst = off.iter().max().unwrap();
+    eprintln!("fundo reduzido: maior diferença {worst}, média {mean:.3}, {big} → {small} bytes");
+    assert!(a.chunks(4).any(|p| p[2] > 120), "nada foi desenhado");
+    assert!(small * 3 < *big, "a redução não poupou memória");
+    assert!(*worst <= 10 && mean < 0.3, "a redução mudou o fundo");
+}

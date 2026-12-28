@@ -145,9 +145,10 @@ pub struct ImageCache {
     completed: Arc<AtomicBool>,
     /// Contador de pedidos (para soltar as imagens mais antigas).
     tick: u64,
-    /// Bytes de textura vivos e o teto deles (0 = o padrão, `BUDGET_BYTES`).
+    /// Bytes de textura vivos e o teto deles (`None` = `auto_budget` da saída).
     bytes: u64,
-    budget: u64,
+    budget: Option<u64>,
+    viewport: (u32, u32),
     /// Envios à GPU feitos no quadro atual (o limite evita um quadro longo ao abrir a biblioteca).
     uploads: u32,
     upload_ms: f32,
@@ -244,8 +245,11 @@ fn pool() -> &'static Arc<Pool> {
     })
 }
 
-/// Teto de memória de imagens na GPU/RAM: acima disso as menos usadas recentemente saem.
-const BUDGET_BYTES: u64 = 384 * 1024 * 1024;
+/// Teto padrão de memória das imagens: 16 telas cheias da saída (127 MB em 1080p), entre 96 e
+/// 384 MB. Acima dele as menos usadas recentemente saem.
+fn auto_budget((w, h): (u32, u32)) -> u64 {
+    (u64::from(w) * u64::from(h) * 4 * 16).clamp(96 << 20, 384 << 20)
+}
 /// Nada pedido nos últimos pedidos (≈ vários quadros) é solto: ainda pode estar na tela.
 const KEEP_RECENT: u64 = 6000;
 /// Imagens esperando que ficam guardadas mesmo sem ninguém pedir (rolagem que vai e volta).
@@ -258,7 +262,7 @@ impl ImageCache {
 
     /// Teto de memória de GPU das imagens. As que estão na tela ficam, mesmo que passem dele.
     pub fn set_budget(&mut self, bytes: u64) {
-        self.budget = bytes;
+        self.budget = Some(bytes);
     }
 
     /// Bytes de GPU ocupados pelas imagens.
@@ -289,6 +293,7 @@ impl ImageCache {
         queue: &wgpu::Queue,
     ) -> Option<ImageEntry> {
         let key = path.to_string_lossy();
+        self.viewport = viewport;
         self.tick += 1;
         let tick = self.tick;
         // O que já dá para mostrar, e se serve de vez ou só enquanto a redução maior não chega.
@@ -357,8 +362,7 @@ impl ImageCache {
             self.bytes = self.bytes.saturating_sub(old.bytes());
             compositor.release_texture(old.id);
         }
-        let budget = if self.budget == 0 { BUDGET_BYTES } else { self.budget };
-        self.trim(budget, compositor);
+        self.trim(self.budget.unwrap_or(auto_budget(self.viewport)), compositor);
         entry
     }
 

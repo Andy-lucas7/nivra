@@ -554,15 +554,16 @@ impl Painter<'_> {
     // ───────────────────────── Vidro ─────────────────────────
 
     /// Fundo de vidro a partir de uma imagem cobrindo a tela inteira. `None` enquanto decodifica.
-    /// O vidro só mostra a imagem borrada: metade da resolução da tela dá o mesmo desfoque.
+    /// O vidro só mostra a imagem borrada: um quarto da resolução da tela dá o mesmo desfoque.
     pub fn image_backdrop(&mut self, path: &Path) -> Option<GlassBackdrop> {
         let (vw, vh) = (self.viewport.0.max(1) as f32, self.viewport.1.max(1) as f32);
-        let img = self.image_for(path, Need::Cover(vw * 0.4, vh * 0.4))?;
+        let img = self.image_for(path, Need::Cover(vw * 0.24, vh * 0.24))?;
         let (iw, ih) = (img.tex.0.max(1) as f32, img.tex.1.max(1) as f32);
         Some(GlassBackdrop {
             texture: img.id,
             size: img.tex,
-            uv_rect: cover_uv((iw, ih), (vw, vh), (0.5, 0.5)),
+            // Pela imagem inteira: a redução arredonda o tamanho e mudaria um pouco a proporção.
+            uv_rect: cover_uv((img.w as f32, img.h as f32), (vw, vh), (0.5, 0.5)),
             src_per_screen_px: 1.0 / (vw / iw).max(vh / ih).max(1e-4),
             content_hash: hash_str(&path.to_string_lossy()),
             live: false,
