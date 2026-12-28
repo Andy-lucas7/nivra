@@ -305,6 +305,8 @@ impl Compositor2D {
             min_filter: wgpu::FilterMode::Linear,
             // Imagens têm mips (sem cintilar ao reduzir em parallax/escala); texto/vídeo têm 1.
             mipmap_filter: wgpu::FilterMode::Linear,
+            // Só custa onde a imagem está inclinada (planos em perspectiva vistos de lado).
+            anisotropy_clamp: 16,
             ..Default::default()
         });
 

@@ -53,6 +53,7 @@ const KIND_MASK: u32 = 2u;
 const KIND_SHADOW: u32 = 3u;
 const KIND_OPAQUE: u32 = 4u;
 const TAU: f32 = 6.28318530718;
+const MIP_SHARPEN: f32 = 0.75;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -116,6 +117,8 @@ fn gradient_t(inst: Inst, local: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let local_dx = dpdx(in.local);
+    let local_dy = dpdy(in.local);
     let inst = insts[in.idx];
     let hs = inst.center_half.zw;
     let radius = clamp(inst.shape.x, 0.0, min(hs.x, hs.y));
@@ -137,16 +140,13 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             fill = mix(inst.color, inst.color2, clamp(gradient_t(inst, in.local), 0.0, 1.0));
         }
 
-        // `textureSampleLevel` é permitido em fluxo não uniforme (o tipo é por instância).
+        // O tipo é por instância (fluxo não uniforme): as derivadas saem de `local` no começo e
+        // vão explícitas. Elas já trazem a perspectiva, então a filtragem anisotrópica mantém
+        // nítida a imagem vista de lado; o fator < 1 compensa o borrão do trilinear.
         let uvn = in.local / (2.0 * max(hs, vec2<f32>(1e-4))) + vec2<f32>(0.5);
         let uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, uvn);
-        // Mip por cálculo (não dá para derivar em fluxo não uniforme): texels por px de tela.
-        let dim = vec2<f32>(textureDimensions(tex, 0));
-        let span = abs(inst.uv_rect.zw - inst.uv_rect.xy) * dim;
-        let scr = vec2<f32>(length(inst.basis.xy), length(inst.basis.zw)) * 2.0 * max(hs, vec2<f32>(1e-4));
-        let ratio = span / max(scr, vec2<f32>(1e-3));
-        let lod = clamp(log2(max(max(ratio.x, ratio.y), 1.0)), 0.0, 12.0);
-        let t = textureSampleLevel(tex, samp, uv, lod);
+        let to_uv = (inst.uv_rect.zw - inst.uv_rect.xy) / (2.0 * max(hs, vec2<f32>(1e-4))) * MIP_SHARPEN;
+        let t = textureSampleGrad(tex, samp, uv, local_dx * to_uv, local_dy * to_uv);
 
         var rgba: vec4<f32>;
         if (kind == KIND_TEXTURE) {
