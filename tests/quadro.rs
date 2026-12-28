@@ -1,0 +1,193 @@
+//! O quadro reaproveitado (cena guardada, blur em cache) tem de sair igual ao mesmo quadro feito
+//! do zero por um renderizador novo.
+
+mod comum;
+
+use std::path::PathBuf;
+
+use nivra::{Font, GlassLook, Rect, Renderer};
+
+const SIZE: (u32, u32) = (640, 360);
+const FONT: Font = Font::new("DejaVu Sans", 22.0, 700);
+
+/// Uma situação da tela: tudo o que muda entre os quadros do teste.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    /// Arte do fundo (cada uma de um tamanho, nenhuma do tamanho da tela).
+    art: usize,
+    /// Arte anterior ainda sumindo.
+    fading: Option<usize>,
+    card_x: f32,
+    label: &'static str,
+    /// Cor de um botão da frente.
+    button: f32,
+    /// Painéis de vidro na frente, um dentro do outro, e vidro solto depois deles.
+    nested: bool,
+}
+
+const BASE: Frame = Frame { art: 0, fading: None, card_x: 40.0, label: "Um", button: 0.2, nested: false };
+
+fn arts() -> Vec<PathBuf> {
+    let dir = std::env::temp_dir().join("nivra-teste-quadro");
+    std::fs::create_dir_all(&dir).unwrap();
+    [(700u32, 230u32), (420, 420), (333, 500)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h))| {
+            let path = dir.join(format!("arte{i}.png"));
+            let i = i as u32;
+            let img = image::RgbImage::from_fn(w, h, |x, y| {
+                let on = ((x / 40 + y / 40 + i) % 2) as u8;
+                image::Rgb([on * 200 + 20, (x * 255 / w) as u8, (y * 255 / h) as u8])
+            });
+            // Os testes rodam juntos: grava ao lado e troca de uma vez.
+            let part = dir.join(format!("arte{i}.{:?}.png", std::thread::current().id()));
+            img.save(&part).unwrap();
+            std::fs::rename(&part, &path).unwrap();
+            path
+        })
+        .collect()
+}
+
+fn draw(r: &mut Renderer, arts: &[PathBuf], f: Frame) {
+    let (w, h) = (SIZE.0 as f32, SIZE.1 as f32);
+    let full = Rect::new(-20.0, -20.0, w + 40.0, h + 40.0);
+    r.begin(SIZE);
+    let mut p = r.back(1.0);
+    if let Some(a) = f.fading {
+        p.backdrop = p.image_backdrop(&arts[a]);
+        p.glass_plate(1, full, 0.0, GlassLook { blur: 26.0, opacity: 0.6, ..Default::default() });
+    }
+    p.backdrop = p.image_backdrop(&arts[f.art]);
+    p.glass_plate(2, full, 0.0, GlassLook { blur: 26.0, opacity: 0.8, ..Default::default() });
+    p.image_cover(5, &arts[1], Rect::new(f.card_x, 60.0, 150.0, 200.0), 16.0, [1.0; 4]);
+    p.text(6, "cena", f.label, FONT, [f.card_x, 270.0], [1.0; 4]);
+
+    let mut p = r.front(1.0);
+    p.glass_plate(10, Rect::new(30.0, 16.0, 260.0, 40.0), 20.0, GlassLook { blur: 12.0, ..Default::default() });
+    p.rect(11, Rect::new(300.0, 16.0, 60.0, 40.0), 20.0, [f.button, 0.4, 0.9, 1.0]);
+    p.text(12, "frente", "Biblioteca", FONT, [44.0, 22.0], [1.0; 4]);
+    if f.nested {
+        let panel = Rect::new(330.0, 70.0, 290.0, 270.0);
+        p.glass_plate(20, panel, 24.0, GlassLook { blur: 30.0, veil: 0.2, ..Default::default() });
+        p.rect(21, Rect::new(350.0, 90.0, 120.0, 90.0), 10.0, [1.0, 0.5, 0.1, 1.0]);
+        for (i, blur) in [3.0, 6.0, 14.0, 22.0].into_iter().enumerate() {
+            let r = Rect::new(345.0 + i as f32 * 66.0, 110.0, 60.0, 80.0);
+            p.glass_plate(22, r, 12.0, GlassLook { blur, ..Default::default() });
+        }
+        p.glass_plate(24, Rect::new(350.0, 125.0, 40.0, 40.0), 8.0, GlassLook { blur: 5.0, ..Default::default() });
+        // Por cima de tudo, mas sobre a cena: o blur dela não pode ter sido trocado no caminho.
+        for (i, blur) in [8.0, 18.0, 40.0].into_iter().enumerate() {
+            let r = Rect::new(30.0 + i as f32 * 90.0, 290.0, 80.0, 50.0);
+            p.glass_plate(30, r, 14.0, GlassLook { blur, ..Default::default() });
+        }
+    }
+    r.finish();
+}
+
+/// Um renderizador novo com a fonte do teste, quando ela existe na máquina.
+fn screen() -> Option<(Renderer, nivra::gpu::WindowSurface, comum::Pixels)> {
+    let mut t = comum::screen(SIZE)?;
+    for f in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf"] {
+        t.0.text.register_font_file(std::path::Path::new(f));
+    }
+    Some(t)
+}
+
+/// Desenha `f` até as imagens terminarem de carregar.
+fn show(r: &mut Renderer, s: &mut nivra::gpu::WindowSurface, arts: &[PathBuf], f: Frame) {
+    loop {
+        draw(r, arts, f);
+        r.present(s, [0.0, 0.0, 0.0, 1.0]);
+        let mut p = r.back(1.0);
+        if arts.iter().all(|a| p.image(a).is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    draw(r, arts, f);
+    r.present(s, [0.0, 0.0, 0.0, 1.0]);
+}
+
+fn sequence() -> Vec<(&'static str, Frame)> {
+    let nested = Frame { nested: true, ..BASE };
+    vec![
+        ("inicio", BASE),
+        ("igual", BASE),
+        ("so_a_frente", Frame { button: 0.9, ..BASE }),
+        ("cena_anda", Frame { card_x: 60.5, ..BASE }),
+        ("texto_da_cena", Frame { label: "Dois", ..BASE }),
+        ("texto_mesmo_tamanho", Frame { label: "Doiz", ..BASE }),
+        ("trocando_arte", Frame { art: 2, fading: Some(0), ..BASE }),
+        ("arte_nova", Frame { art: 2, ..BASE }),
+        ("aninhado", nested),
+        ("aninhado_igual", nested),
+        ("aninhado_frente", Frame { button: 0.7, ..nested }),
+        ("volta", BASE),
+    ]
+}
+
+#[test]
+fn quadro_reaproveitado_igual_ao_feito_do_zero() {
+    let arts = arts();
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let dump = std::env::var_os("NIVRA_DUMP").map(PathBuf::from);
+    for (name, f) in sequence() {
+        show(&mut r, &mut s, &arts, f);
+        let reused = out.lock().unwrap().clone();
+        let (mut r2, mut s2, out2) = screen().unwrap();
+        show(&mut r2, &mut s2, &arts, f);
+        let fresh = out2.lock().unwrap().clone();
+        if let Some(d) = &dump {
+            let _ = std::fs::write(d.join(format!("{name}.reuso.bgra")), &reused);
+            let _ = std::fs::write(d.join(format!("{name}.novo.bgra")), &fresh);
+        }
+        let worst = reused.iter().zip(&fresh).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        eprintln!("{name}: maior diferença {worst}");
+        if dump.is_none() {
+            assert!(worst <= 1, "{name}: o quadro reaproveitado saiu diferente ({worst})");
+        }
+    }
+}
+
+#[test]
+fn quadro_parado_nao_refaz_blur() {
+    let arts = arts();
+    let Some((mut r, mut s, _)) = screen() else { return };
+    let nested = Frame { nested: true, ..BASE };
+    for (f, only_front) in [(BASE, false), (nested, true)] {
+        show(&mut r, &mut s, &arts, f);
+        let before = r.glass_stats().blur_passes;
+        draw(&mut r, &arts, f);
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        let passes = r.glass_stats().blur_passes - before;
+        // O vidro de dentro borra um painel refeito a cada quadro; o resto está guardado.
+        assert_eq!(passes > 0, only_front, "{passes} passes num quadro igual ao anterior");
+    }
+}
+
+#[test]
+fn volta_igual_depois_de_soltar_a_memoria() {
+    let arts = arts();
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let f = Frame { nested: true, ..BASE };
+    show(&mut r, &mut s, &arts, f);
+    let before = out.lock().unwrap().clone();
+    r.release_memory();
+    show(&mut r, &mut s, &arts, f);
+    assert!(before == *out.lock().unwrap(), "o quadro mudou depois de soltar a memória");
+}
+
+#[test]
+fn texturas_do_vidro_aninhado_saem_e_voltam() {
+    let arts = arts();
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let f = Frame { nested: true, ..BASE };
+    show(&mut r, &mut s, &arts, f);
+    let before = out.lock().unwrap().clone();
+    for _ in 0..620 {
+        draw(&mut r, &arts, BASE);
+    }
+    show(&mut r, &mut s, &arts, f);
+    assert!(before == *out.lock().unwrap());
+}

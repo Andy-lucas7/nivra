@@ -1,6 +1,5 @@
-//! Pirâmide de blur do backdrop do vidro: downsample 2× anti-aliased (base = saída × qualidade, 4 níveis)
-//! + Gaussiana separável densa de 15 taps (passo 1,0 texel)
-//! (zero ghosting, zero artefatos de caixa, cache LRU).
+//! Pirâmide de blur do backdrop do vidro: downsample 2× anti-aliased (base = saída × qualidade, 4
+//! níveis) e Gaussiana separável densa de 15 taps (passo de 1 texel), com cache LRU dos resultados.
 
 #[allow(unused_imports)]
 use super::*;
@@ -32,17 +31,22 @@ pub struct BlurRequest {
     pub opaque: bool,
 }
 
+/// Resultado de um blur. Vale até o próximo pedido de blur (os alvos podem mudar de lugar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlurHandle {
+    pub(super) set: usize,
     pub(super) slot: usize,
+    /// Identidade da textura do resultado, para os caches de bind group (nunca 0).
+    pub(super) uid: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct CacheKey {
     pub(super) content_hash: u64,
+    /// Textura de origem: o mesmo caminho recarregado é outro conteúdo.
+    pub(super) src_id: u64,
     pub(super) frame_token: u64,
     pub(super) blur_q: u16,
-    pub(super) src: (u32, u32),
 }
 
 pub(super) struct ResultSlot {
@@ -50,25 +54,49 @@ pub(super) struct ResultSlot {
     pub(super) size: (u32, u32),
     pub(super) key: Option<CacheKey>,
     pub(super) stamp: u64,
+    pub(super) uid: u64,
 }
 
+/// Um alvo da pirâmide e o bind group que o lê.
+pub(super) struct Level {
+    tex: Tex,
+    read: wgpu::BindGroup,
+}
+
+/// Pirâmide de **um** tamanho de fonte. Cada nível só ganha textura quando um blur passa por ele:
+/// os níveis de cima (os maiores) quase nunca são usados.
 pub(super) struct Targets {
     pub(super) src_size: (u32, u32),
-    pub(super) res_scale: f32,
     pub(super) sizes: [(u32, u32); MAX_LEVELS],
-    /// Mips de downsample (níveis 0..MAX_LEVELS).
-    pub(super) down: Vec<Tex>,
+    /// Mips de downsample.
+    down: [Option<Level>; MAX_LEVELS],
     /// Alvos temporários do passe horizontal da Gaussiana (1 por nível).
-    pub(super) horiz: Vec<Tex>,
-    /// Bind groups que LEEM `down[i]` / `horiz[i]`.
-    pub(super) read_down: Vec<wgpu::BindGroup>,
-    pub(super) read_horiz: Vec<wgpu::BindGroup>,
-    /// Bind groups da fonte externa, por `BlurSource::id`.
-    pub(super) src_groups: HashMap<u64, wgpu::BindGroup>,
+    horiz: [Option<Level>; MAX_LEVELS],
+    /// Bind groups da fonte externa, por `BlurSource::id`, com o relógio do último uso.
+    src_groups: HashMap<u64, (wgpu::BindGroup, u64)>,
     pub(super) slots: Vec<ResultSlot>,
-    /// `(content_hash, frame_token)` da cadeia de descida e quantos níveis já estão calculados.
-    pub(super) down_key: Option<(u64, u64)>,
-    pub(super) down_depth: usize,
+    /// `(content_hash, src_id, frame_token)` da cadeia de descida e quantos níveis já estão
+    /// calculados.
+    down_key: Option<(u64, u64, u64)>,
+    down_depth: usize,
+    /// Relógio do último uso.
+    used: u64,
+}
+
+impl Targets {
+    fn new(src: (u32, u32), res_scale: f32) -> Self {
+        Self {
+            src_size: src,
+            sizes: mip_sizes(src, res_scale),
+            down: Default::default(),
+            horiz: Default::default(),
+            src_groups: HashMap::new(),
+            slots: Vec::with_capacity(RESULT_SLOTS),
+            down_key: None,
+            down_depth: 0,
+            used: 0,
+        }
+    }
 }
 
 /// Tamanhos da pirâmide. `res_scale` = qualidade (1,0 = mip 0 na resolução da saída).
@@ -116,11 +144,11 @@ pub(super) struct BlurPyramid {
     pub(super) gauss: wgpu::RenderPipeline,
     pub(super) layout: wgpu::BindGroupLayout,
     pub(super) sampler: wgpu::Sampler,
-    pub(super) targets: Option<Targets>,
-    /// Muda a cada recriação dos alvos (invalida bind groups que apontam para eles).
-    pub(super) epoch: u32,
+    /// Uma pirâmide por tamanho de fonte: a cena e as artes de fundo convivem no mesmo quadro.
+    pub(super) targets: Vec<Targets>,
+    pub(super) next_uid: u64,
     pub(super) clock: u64,
-    /// Slots com `stamp >= frame_floor` já foram usados neste frame e não podem ser reciclados.
+    /// O que tem `stamp >= frame_floor` já foi usado neste frame e não pode ser reciclado.
     pub(super) frame_floor: u64,
     /// Qualidade: fração da resolução da saída no mip 0 (`RenderQuality`).
     pub(super) res_scale: f32,
@@ -162,20 +190,32 @@ impl BlurPyramid {
             )
         };
         Self {
-            down: make("prism_glass_down", "fs_down"),
-            gauss: make("prism_glass_gauss", "fs_gauss"),
+            down: make("nivra_glass_down", "fs_down"),
+            gauss: make("nivra_glass_gauss", "fs_gauss"),
             layout,
             sampler: linear_clamp_sampler(device),
-            targets: None,
-            epoch: 0,
+            targets: Vec::new(),
+            next_uid: 1,
             clock: 1,
             frame_floor: 1,
             res_scale: 1.0,
         }
     }
 
+    /// Começa um frame e solta o que o anterior deixou de usar além da cota.
     pub(super) fn begin_frame(&mut self) {
+        let last = self.frame_floor;
         self.frame_floor = self.clock + 1;
+        if self.targets.len() > SIZE_SETS {
+            self.targets.retain(|t| t.used >= last);
+        }
+        for t in &mut self.targets {
+            // Um bind group parado seguraria a textura de uma imagem que já saiu da memória.
+            t.src_groups.retain(|_, g| g.1 >= last);
+            if t.slots.len() > RESULT_SLOTS {
+                t.slots.retain(|s| s.stamp >= last);
+            }
+        }
     }
 
     pub(super) fn group(
@@ -204,55 +244,46 @@ impl BlurPyramid {
         })
     }
 
-    /// (Re)cria os alvos **somente** se o tamanho da fonte mudou.
-    pub(super) fn ensure_targets(&mut self, device: &wgpu::Device, ring: &ParamRing, src: (u32, u32)) {
-        if self.targets.as_ref().is_some_and(|t| t.src_size == src && t.res_scale == self.res_scale) {
-            return;
+    /// Índice da pirâmide de fontes de tamanho `src`. Uma nova toma o lugar da que está há mais
+    /// tempo sem uso, se já houver `SIZE_SETS`.
+    fn set_for(&mut self, src: (u32, u32)) -> usize {
+        if let Some(i) = self.targets.iter().position(|t| t.src_size == src) {
+            return i;
         }
-        let sizes = mip_sizes(src, self.res_scale);
-        let down: Vec<Tex> = sizes
-            .iter()
-            .map(|&s| make_target(device, "prism_glass_down", s, PYRAMID_FORMAT))
-            .collect();
-        let horiz: Vec<Tex> = sizes
-            .iter()
-            .map(|&s| make_target(device, "prism_glass_horiz", s, PYRAMID_FORMAT))
-            .collect();
-        let read_down: Vec<wgpu::BindGroup> =
-            down.iter().map(|t| self.group(device, ring, &t.view)).collect();
-        let read_horiz: Vec<wgpu::BindGroup> =
-            horiz.iter().map(|t| self.group(device, ring, &t.view)).collect();
-        let slots = Vec::with_capacity(RESULT_SLOTS);
-        self.epoch = self.epoch.wrapping_add(1);
-        self.targets = Some(Targets {
-            src_size: src,
-            res_scale: self.res_scale,
-            sizes,
-            down,
-            horiz,
-            read_down,
-            read_horiz,
-            src_groups: HashMap::new(),
-            slots,
-            down_key: None,
-            down_depth: 0,
-        });
+        let fresh = Targets::new(src, self.res_scale);
+        let floor = self.frame_floor;
+        let idle = self.targets.iter().enumerate().filter(|(_, t)| t.used < floor).min_by_key(|(_, t)| t.used).map(|(i, _)| i);
+        match idle {
+            Some(i) if self.targets.len() >= SIZE_SETS => {
+                self.targets[i] = fresh;
+                i
+            }
+            _ => {
+                self.targets.push(fresh);
+                self.targets.len() - 1
+            }
+        }
+    }
+
+    fn level(&self, device: &wgpu::Device, ring: &ParamRing, label: &str, size: (u32, u32)) -> Level {
+        let tex = make_target(device, label, size, PYRAMID_FORMAT);
+        let read = self.group(device, ring, &tex.view);
+        Level { tex, read }
     }
 
     pub(super) fn release(&mut self) {
-        self.targets = None;
-        self.epoch = self.epoch.wrapping_add(1);
+        self.targets.clear();
     }
 
     pub(super) fn invalidate_content(&mut self, content_hash: u64) {
-        if let Some(t) = self.targets.as_mut() {
+        for t in &mut self.targets {
             for slot in &mut t.slots {
                 if slot.key.is_some_and(|k| k.content_hash == content_hash) {
                     slot.key = None;
                     slot.stamp = 0;
                 }
             }
-            if t.down_key.is_some_and(|(h, _)| h == content_hash) {
+            if t.down_key.is_some_and(|k| k.0 == content_hash) {
                 t.down_key = None;
                 t.down_depth = 0;
             }
@@ -260,10 +291,7 @@ impl BlurPyramid {
     }
 
     pub(super) fn view(&self, handle: BlurHandle) -> Option<&wgpu::TextureView> {
-        self.targets
-            .as_ref()
-            .and_then(|t| t.slots.get(handle.slot))
-            .map(|s| &s.tex.view)
+        self.targets.get(handle.set).and_then(|t| t.slots.get(handle.slot)).map(|s| &s.tex.view)
     }
 
     /// Garante o blur de `req` para `src` e devolve o slot. Grava os passes em `encoder`.
@@ -286,39 +314,22 @@ impl BlurPyramid {
         {
             return None;
         }
-        self.ensure_targets(device, ring, (src.width, src.height));
+        let set = self.set_for((src.width, src.height));
 
         let blur_q = quantize_blur(req.blur_px);
-        let key = CacheKey {
-            content_hash: req.content_hash,
-            frame_token: req.frame_token,
-            blur_q,
-            src: (src.width, src.height),
-        };
+        let key = CacheKey { content_hash: req.content_hash, src_id: src.id, frame_token: req.frame_token, blur_q };
 
         self.clock += 1;
         let now = self.clock;
         let floor = self.frame_floor;
-
-        // Bind group da fonte externa (criado só se faltar).
-        let need_ext = {
-            let t = self.targets.as_ref()?;
-            !t.src_groups.contains_key(&src.id)
-        };
-        let ext_group = if need_ext {
-            Some(self.group(device, ring, src.view))
-        } else {
-            None
-        };
-
-        let mut bumped_epoch = false;
-        let t = self.targets.as_mut()?;
+        let t = &mut self.targets[set];
+        t.used = now;
 
         // Acerto de cache.
-        if let Some(i) = t.slots.iter().position(|s| s.key == Some(key)) {
-            t.slots[i].stamp = now;
+        if let Some((slot, s)) = t.slots.iter_mut().enumerate().find(|(_, s)| s.key == Some(key)) {
+            s.stamp = now;
             stats.blur_hits += 1;
-            return Some(BlurHandle { slot: i });
+            return Some(BlurHandle { set, slot, uid: s.uid });
         }
 
         let (level, sigma) = plan_blur(blur_q, src.width, t.sizes[0].0);
@@ -326,40 +337,20 @@ impl BlurPyramid {
         let needs_mip0_down = src.width as f32 > t.sizes[0].0 as f32 * 1.15
             || src.height as f32 > t.sizes[0].1 as f32 * 1.15;
 
-        // Vítima LRU para o resultado do nível `level`.
-        let victim = match t
+        // Lugar do resultado: o menos usado que este frame ainda não tocou, ou um novo.
+        let idle = t
             .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| s.stamp < floor)
             .min_by_key(|(_, s)| (u8::from(s.size != mip_size), s.stamp))
-            .map(|(i, _)| i)
-        {
-            Some(i) => {
-                if t.slots[i].size != mip_size {
-                    t.slots[i].tex = make_target(device, "prism_glass_result", mip_size, PYRAMID_FORMAT);
-                    t.slots[i].size = mip_size;
-                    t.slots[i].key = None;
-                    bumped_epoch = true;
-                }
-                i
-            }
-            None if t.slots.len() < RESULT_SLOTS => {
-                let idx = t.slots.len();
-                t.slots.push(ResultSlot {
-                    tex: make_target(device, "prism_glass_result", mip_size, PYRAMID_FORMAT),
-                    size: mip_size,
-                    key: None,
-                    stamp: 0,
-                });
-                bumped_epoch = true;
-                idx
-            }
-            None => return None,
-        };
+            .map(|(i, _)| i);
+        if idle.is_none() && t.slots.len() >= MAX_RESULT_SLOTS {
+            return None;
+        }
 
         // Cadeia de descida reaproveitada entre blurs do mesmo conteúdo/frame.
-        let chain = (req.content_hash, req.frame_token);
+        let chain = (req.content_hash, src.id, req.frame_token);
         if t.down_key != Some(chain) {
             t.down_key = Some(chain);
             t.down_depth = 0;
@@ -376,11 +367,49 @@ impl BlurPyramid {
             return None;
         }
 
-        if let Some(group) = ext_group {
-            if t.src_groups.len() >= SRC_GROUP_CACHE_LIMIT {
-                t.src_groups.clear();
+        // Só agora se cria o que falta: nada acima disto pode desistir com o trabalho pela metade.
+        let reads_src = !need_down || first_down == start_lvl;
+        if reads_src && !self.targets[set].src_groups.contains_key(&src.id) {
+            let group = self.group(device, ring, src.view);
+            self.targets[set].src_groups.insert(src.id, (group, now));
+        }
+        for lvl in 0..=level {
+            if need_down && lvl >= start_lvl && self.targets[set].down[lvl].is_none() {
+                let made = self.level(device, ring, "nivra_glass_down", self.targets[set].sizes[lvl]);
+                self.targets[set].down[lvl] = Some(made);
             }
-            t.src_groups.insert(src.id, group);
+        }
+        if self.targets[set].horiz[level].is_none() {
+            let made = self.level(device, ring, "nivra_glass_horiz", mip_size);
+            self.targets[set].horiz[level] = Some(made);
+        }
+        let victim = match idle {
+            Some(i) if self.targets[set].slots[i].size == mip_size => i,
+            _ => {
+                let slot = ResultSlot {
+                    tex: make_target(device, "nivra_glass_result", mip_size, PYRAMID_FORMAT),
+                    size: mip_size,
+                    key: None,
+                    stamp: 0,
+                    uid: self.next_uid,
+                };
+                self.next_uid += 1;
+                let slots = &mut self.targets[set].slots;
+                match idle {
+                    Some(i) if slots.len() >= RESULT_SLOTS => {
+                        slots[i] = slot;
+                        i
+                    }
+                    _ => {
+                        slots.push(slot);
+                        slots.len() - 1
+                    }
+                }
+            }
+        };
+        let t = &mut self.targets[set];
+        if let Some(g) = t.src_groups.get_mut(&src.id) {
+            g.1 = now;
         }
 
         // Passo 1: Downsample 2× progressivo (anti-aliased, 4 taps bilineares).
@@ -388,9 +417,9 @@ impl BlurPyramid {
         if need_down && level >= first_down {
             for lvl in first_down..=level {
                 let (group, src_sz) = if lvl == start_lvl {
-                    (t.src_groups.get(&src.id)?, (src.width, src.height))
+                    (&t.src_groups.get(&src.id)?.0, (src.width, src.height))
                 } else {
-                    (&t.read_down[lvl - 1], t.sizes[lvl - 1])
+                    (&t.down[lvl - 1].as_ref()?.read, t.sizes[lvl - 1])
                 };
                 let params = PassParams {
                     a: [
@@ -404,11 +433,11 @@ impl BlurPyramid {
                 let dyn_off = ring.push(queue, &params)?;
                 record_fullscreen(
                     encoder,
-                    "prism_glass_down_pass",
+                    "nivra_glass_down_pass",
                     &self.down,
                     group,
                     dyn_off,
-                    &t.down[lvl].view,
+                    &t.down[lvl].as_ref()?.tex.view,
                 );
                 stats.blur_passes += 1;
             }
@@ -417,9 +446,9 @@ impl BlurPyramid {
 
         // Passo 2: Gaussiana separável densa de 15 taps (H → horiz[level], V → slots[victim]).
         let gauss_in = if need_down {
-            &t.read_down[level]
+            &t.down[level].as_ref()?.read
         } else {
-            t.src_groups.get(&src.id)?
+            &t.src_groups.get(&src.id)?.0
         };
         let params_h = PassParams {
             a: [
@@ -433,11 +462,11 @@ impl BlurPyramid {
         let off_h = ring.push(queue, &params_h)?;
         record_fullscreen(
             encoder,
-            "prism_glass_gauss_h",
+            "nivra_glass_gauss_h",
             &self.gauss,
             gauss_in,
             off_h,
-            &t.horiz[level].view,
+            &t.horiz[level].as_ref()?.tex.view,
         );
         stats.blur_passes += 1;
 
@@ -448,9 +477,9 @@ impl BlurPyramid {
         let off_v = ring.push(queue, &params_v)?;
         record_fullscreen(
             encoder,
-            "prism_glass_gauss_v",
+            "nivra_glass_gauss_v",
             &self.gauss,
-            &t.read_horiz[level],
+            &t.horiz[level].as_ref()?.read,
             off_v,
             &t.slots[victim].tex.view,
         );
@@ -460,9 +489,6 @@ impl BlurPyramid {
         slot.key = Some(key);
         slot.stamp = now;
         stats.blur_misses += 1;
-        if bumped_epoch {
-            self.epoch = self.epoch.wrapping_add(1);
-        }
-        Some(BlurHandle { slot: victim })
+        Some(BlurHandle { set, slot: victim, uid: slot.uid })
     }
 }

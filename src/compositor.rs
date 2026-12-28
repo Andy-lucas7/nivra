@@ -661,12 +661,17 @@ impl Compositor2D {
     where
         F: FnMut(&mut wgpu::RenderPass<'_>, u32),
     {
-        if canvas.batches.is_empty() {
-            return;
-        }
+        self.draw_batches(canvas, 0..canvas.batches.len(), pass, &mut on_marker);
+    }
+
+    fn draw_batches<F>(&self, canvas: &Canvas, range: std::ops::Range<usize>, pass: &mut wgpu::RenderPass<'_>, on_marker: &mut F)
+    where
+        F: FnMut(&mut wgpu::RenderPass<'_>, u32),
+    {
+        let Some(batches) = canvas.batches.get(range).filter(|b| !b.is_empty()) else { return };
         pass.set_bind_group(0, &canvas.bind_group, &[]);
         let mut current: Option<BlendKind> = None;
-        for batch in &canvas.batches {
+        for batch in batches {
             if batch.marker != NO_MARKER {
                 on_marker(pass, batch.marker);
                 pass.set_bind_group(0, &canvas.bind_group, &[]);
@@ -707,26 +712,7 @@ impl Compositor2D {
     ) where
         F: FnMut(&mut wgpu::RenderPass<'_>, u32),
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nivra_c2d_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(clear[0]),
-                        g: f64::from(clear[1]),
-                        b: f64::from(clear[2]),
-                        a: f64::from(clear[3]),
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        self.draw_with(canvas, &mut pass, on_marker);
+        self.render_range_with(encoder, view, Some(clear), canvas, 0..canvas.batches.len(), on_marker);
     }
 
     /// Pontos de corte para vidro em camadas: `(índice do batch, nível)` onde o primeiro marcador
@@ -776,7 +762,7 @@ impl Compositor2D {
             None => wgpu::LoadOp::Load,
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nivra_c2d_range_pass"),
+            label: Some("nivra_c2d_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
@@ -790,29 +776,7 @@ impl Compositor2D {
             occlusion_query_set: None,
         });
         let end = range.end.min(canvas.batches.len());
-        let start = range.start.min(end);
-        if start >= end {
-            return;
-        }
-        pass.set_bind_group(0, &canvas.bind_group, &[]);
-        let mut current: Option<BlendKind> = None;
-        for batch in &canvas.batches[start..end] {
-            if batch.marker != NO_MARKER {
-                on_marker(&mut pass, batch.marker);
-                pass.set_bind_group(0, &canvas.bind_group, &[]);
-                current = None;
-                continue;
-            }
-            if current != Some(batch.blend) {
-                pass.set_pipeline(&self.pipelines[batch.blend as usize]);
-                current = Some(batch.blend);
-            }
-            let Some(group) = self.entry(batch.tex).and_then(|t| t.bind_group.as_ref()) else {
-                continue;
-            };
-            pass.set_bind_group(1, group, &[]);
-            pass.draw(0..4, batch.start..batch.end);
-        }
+        self.draw_batches(canvas, range.start.min(end)..end, &mut pass, &mut on_marker);
     }
 
     /// Renderiza em `view` tudo que aparece **antes do primeiro marcador** (fundo, gradientes,
@@ -825,44 +789,8 @@ impl Compositor2D {
         clear: [f32; 4],
         canvas: &Canvas,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nivra_c2d_glass_backdrop"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(clear[0]),
-                        g: f64::from(clear[1]),
-                        b: f64::from(clear[2]),
-                        a: f64::from(clear[3]),
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        if canvas.batches.is_empty() {
-            return;
-        }
-        pass.set_bind_group(0, &canvas.bind_group, &[]);
-        let mut current: Option<BlendKind> = None;
-        for batch in &canvas.batches {
-            if batch.marker != NO_MARKER {
-                break;
-            }
-            if current != Some(batch.blend) {
-                pass.set_pipeline(&self.pipelines[batch.blend as usize]);
-                current = Some(batch.blend);
-            }
-            let Some(group) = self.entry(batch.tex).and_then(|t| t.bind_group.as_ref()) else {
-                continue;
-            };
-            pass.set_bind_group(1, group, &[]);
-            pass.draw(0..4, batch.start..batch.end);
-        }
+        let first = canvas.batches.iter().position(|b| b.marker != NO_MARKER).unwrap_or(canvas.batches.len());
+        self.render_range_with(encoder, view, Some(clear), canvas, 0..first, |_, _| {});
     }
 }
 
@@ -882,7 +810,7 @@ struct DrawItem {
     marker: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Batch {
     blend: BlendKind,
     tex: TextureId,
@@ -957,8 +885,17 @@ pub struct Canvas {
     markers: u32,
     /// `seq` de cada instância em `gpu_instances` (a ordem muda no sort do `flush`).
     gpu_seq: Vec<u32>,
-    /// Cópia das instâncias do último `flush`: base sem deriva para os deltas.
+    /// Cópia das instâncias do último `flush`: base sem deriva para os deltas e o que está na GPU.
     base_instances: Vec<QuadInstance>,
+    /// `transform_range` mexeu nas instâncias: a GPU pode não ter mais a cópia de `base_instances`.
+    moved: bool,
+    /// Índices de `items` na ordem de desenho (os itens são grandes demais para o sort mover).
+    order: Vec<(u32, u32, u32)>,
+    /// Lotes e versões das texturas deles no `flush` anterior.
+    last_batches: Vec<Batch>,
+    versions: Vec<u64>,
+    last_versions: Vec<u64>,
+    last_viewport: (u32, u32),
 }
 
 impl Canvas {
@@ -994,6 +931,12 @@ impl Canvas {
             markers: 0,
             gpu_seq: Vec::with_capacity(INITIAL_CAPACITY),
             base_instances: Vec::with_capacity(INITIAL_CAPACITY),
+            moved: false,
+            order: Vec::with_capacity(INITIAL_CAPACITY),
+            last_batches: Vec::with_capacity(64),
+            versions: Vec::with_capacity(64),
+            last_versions: Vec::with_capacity(64),
+            last_viewport: (0, 0),
         }
     }
 
@@ -1110,6 +1053,7 @@ impl Canvas {
             && lin[1].abs() < 1e-6
             && lin[2].abs() < 1e-6
             && (lin[3] - 1.0).abs() < 1e-6;
+        self.moved = true;
         for (inst, s) in self.gpu_instances.iter_mut().zip(self.gpu_seq.iter()) {
             if !seq.contains(s) {
                 continue;
@@ -1264,14 +1208,21 @@ impl Canvas {
 
     /// Ordena por Z, agrupa em batches (mesmo blend + textura) e envia à GPU. O buffer só é
     /// recriado se a lista passou a ser maior que a capacidade (mudança de cena, não por frame).
-    pub fn flush(&mut self, compositor: &Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) {
-        // (z, seq) é único: o sort instável não alocaria e ainda é determinístico.
-        self.items.sort_unstable_by_key(|i| (i.z, i.seq));
+    ///
+    /// `false` se a lista saiu igual à do `flush` anterior: mesmos quads, na mesma ordem, com as
+    /// mesmas texturas. Não vê o que há dentro dos marcadores nem texturas reescritas no lugar.
+    pub fn flush(&mut self, compositor: &Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        // (z, seq) é único: o sort instável não aloca e ainda é determinístico.
+        self.order.clear();
+        self.order.extend(self.items.iter().zip(0u32..).map(|(item, i)| (item.z, item.seq, i)));
+        self.order.sort_unstable();
 
         self.gpu_instances.clear();
         self.gpu_seq.clear();
+        mem::swap(&mut self.batches, &mut self.last_batches);
         self.batches.clear();
-        for item in &self.items {
+        for &(_, _, i) in &self.order {
+            let item = &self.items[i as usize];
             let index = u32::try_from(self.gpu_instances.len()).unwrap_or(u32::MAX);
             if item.marker != NO_MARKER {
                 self.batches.push(Batch {
@@ -1303,6 +1254,10 @@ impl Canvas {
             }
         }
 
+        mem::swap(&mut self.versions, &mut self.last_versions);
+        self.versions.clear();
+        self.versions.extend(self.batches.iter().map(|b| compositor.texture_version(b.tex)));
+
         self.glass_stages.clear();
         self.stage_markers.clear();
         let mut cursor = 0usize;
@@ -1333,6 +1288,15 @@ impl Canvas {
             self.post_glass_batches = cursor..total;
         }
 
+        let same_quads = !self.moved && bytemuck::cast_slice::<_, u8>(&self.gpu_instances) == bytemuck::cast_slice::<_, u8>(&self.base_instances);
+        let same_size = self.viewport == self.last_viewport;
+        // O id do marcador muda com o que é desenhado em outros canvas: vale só a posição dele.
+        let same_batches = self.batches.len() == self.last_batches.len()
+            && self.batches.iter().zip(&self.last_batches).all(|(a, b)| {
+                Batch { marker: NO_MARKER, ..*a } == Batch { marker: NO_MARKER, ..*b } && (a.marker == NO_MARKER) == (b.marker == NO_MARKER)
+            });
+        let changed = !(same_quads && same_size && same_batches && self.versions == self.last_versions);
+
         if self.gpu_instances.len() > self.capacity {
             let capacity = self.gpu_instances.len().next_power_of_two();
             let (buffer, bind_group) =
@@ -1341,16 +1305,23 @@ impl Canvas {
             self.bind_group = bind_group;
             self.capacity = capacity;
         }
-        if !self.gpu_instances.is_empty() {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.gpu_instances));
+        if !same_quads {
+            if !self.gpu_instances.is_empty() {
+                queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.gpu_instances));
+            }
+            self.base_instances.clear();
+            self.base_instances.extend_from_slice(&self.gpu_instances);
+            self.moved = false;
         }
-        self.base_instances.clear();
-        self.base_instances.extend_from_slice(&self.gpu_instances);
-        let globals = GlobalsRaw {
-            viewport: [self.viewport.0 as f32, self.viewport.1 as f32],
-            _pad: [0.0; 2],
-        };
-        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        if !same_size {
+            let globals = GlobalsRaw {
+                viewport: [self.viewport.0 as f32, self.viewport.1 as f32],
+                _pad: [0.0; 2],
+            };
+            queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+            self.last_viewport = self.viewport;
+        }
+        changed
     }
 }
 

@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use crate::compositor::{Compositor2D, TextureId};
+use crate::images::Need;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// Base comum dos shaders assados (parâmetros, vértices, cópia e gaussiana).
@@ -36,11 +37,13 @@ pub fn baked_path(kind: &str, args: &str) -> PathBuf {
 /// Imagem que uma receita precisa antes de desenhar.
 pub struct RecipeSource {
     pub path: PathBuf,
+    /// Tamanho em que a receita usa a fonte: evita carregar inteira uma arte que vai virar borrão.
+    pub need: Need,
     /// Se a fonte não abrir: `true` = a imagem assada também falha; `false` = sai sem ela.
     pub required: bool,
 }
 
-/// Fonte pronta na GPU.
+/// Fonte pronta na GPU (`width`×`height` = tamanho da imagem, que pode ser maior que o da textura).
 pub struct SourceImage {
     pub view: wgpu::TextureView,
     pub width: u32,

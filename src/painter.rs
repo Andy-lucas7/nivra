@@ -16,13 +16,29 @@ use crate::compositor::{BlendKind, Canvas, Compositor2D, GradientKind, QuadInsta
 use crate::geom::{contain, cover_uv, Rect, IDENTITY};
 use crate::glass::{hash_str, GlassBackdrop, GlassDraw, GlassLayer, GlassMode, GlassParams};
 use crate::gpu::GpuContext;
-use crate::images::{ImageCache, ImageEntry};
+use crate::images::{ImageCache, ImageEntry, Need};
 use crate::text::{TextAlignment, TextLayout, TextSpec, TextSystem};
 
 /// Textura de cada slot de texto no compositor. Uma por `TextSystem`.
 #[derive(Default)]
 pub struct TextTextures {
     map: HashMap<String, (TextureId, u64)>,
+}
+
+impl TextTextures {
+    /// Solta a textura de um slot que o `TextSystem` já descartou.
+    pub fn release(&mut self, slot: &str, compositor: &mut Compositor2D) {
+        if let Some((id, _)) = self.map.remove(slot) {
+            compositor.release_texture(id);
+        }
+    }
+
+    /// Solta todas (junto com `TextSystem::clear`).
+    pub fn clear(&mut self, compositor: &mut Compositor2D) {
+        for (_, (id, _)) in self.map.drain() {
+            compositor.release_texture(id);
+        }
+    }
 }
 
 /// Estilo de texto: família, tamanho (unidades), peso e espaço entre letras (em).
@@ -339,6 +355,16 @@ impl Painter<'_> {
         self.images.get(path, self.viewport, self.compositor, self.device, self.queue)
     }
 
+    /// Imagem para aparecer no tamanho `need` (em px da tela): guarda só a resolução que ele pede.
+    pub fn image_for(&mut self, path: &Path, need: Need) -> Option<ImageEntry> {
+        self.images.get_for(path, need, self.viewport, self.compositor, self.device, self.queue)
+    }
+
+    /// Tamanho em px da tela de uma caixa de meio tamanho `half` na base `xf`.
+    fn on_screen(half: [f32; 2], xf: [f32; 4]) -> (f32, f32) {
+        (half[0] * 2.0 * xf[0].hypot(xf[1]), half[1] * 2.0 * xf[2].hypot(xf[3]))
+    }
+
     /// Textura em `r` com o recorte `uv` e a tinta `tint`.
     pub fn texture(&mut self, z: u32, id: TextureId, r: Rect, uv: [f32; 4], radius: f32, tint: [f32; 4]) {
         let q = self.shape(r).kind(QuadKind::Texture).uv(uv).radius(radius * self.k).color(tint);
@@ -347,7 +373,7 @@ impl Painter<'_> {
 
     /// Imagem cobrindo `r`, cortada ao centro. `false` se ainda não está pronta (nada é desenhado).
     pub fn image_cover(&mut self, z: u32, path: &Path, r: Rect, radius: f32, tint: [f32; 4]) -> bool {
-        let Some(img) = self.image(path) else { return false };
+        let Some(img) = self.image_for(path, Need::Cover(r.w * self.k, r.h * self.k)) else { return false };
         let uv = cover_uv((img.w as f32, img.h as f32), (r.w, r.h), (0.5, 0.5));
         self.texture(z, img.id, r, uv, radius, tint);
         true
@@ -356,7 +382,7 @@ impl Painter<'_> {
     /// Imagem inteira dentro de `area`, sem cortar nem esticar (logos). `align` como em
     /// [`contain`](crate::geom::contain). Devolve o retângulo ocupado.
     pub fn image_contain(&mut self, z: u32, path: &Path, area: Rect, align: [f32; 2], tint: [f32; 4]) -> Option<Rect> {
-        let img = self.image(path)?;
+        let img = self.image_for(path, Need::Contain(area.w * self.k, area.h * self.k))?;
         let r = contain((img.w as f32, img.h as f32), area, align);
         self.texture(z, img.id, r, [0.0, 0.0, 1.0, 1.0], 0.0, tint);
         Some(r)
@@ -364,7 +390,8 @@ impl Painter<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn image_cover_xf(&mut self, z: u32, path: &Path, center: [f32; 2], half: [f32; 2], xf: [f32; 4], radius: f32, tint: [f32; 4]) -> bool {
-        let Some(img) = self.image(path) else { return false };
+        let (w, h) = Self::on_screen(half, xf);
+        let Some(img) = self.image_for(path, Need::Cover(w, h)) else { return false };
         let uv = cover_uv((img.w as f32, img.h as f32), (half[0] * 2.0, half[1] * 2.0), (0.5, 0.5));
         let q = QuadInstance::new(center, half, xf, 1.0).kind(QuadKind::Texture).uv(uv).radius(radius).color(tint);
         self.push(z, img.id, q);
@@ -373,7 +400,8 @@ impl Painter<'_> {
 
     /// Imagem inteira numa caixa local `box_half` centrada em `center`. Devolve o meio tamanho usado.
     pub fn image_contain_xf(&mut self, z: u32, path: &Path, center: [f32; 2], box_half: [f32; 2], xf: [f32; 4], tint: [f32; 4]) -> Option<[f32; 2]> {
-        let img = self.image(path)?;
+        let (w, h) = Self::on_screen(box_half, xf);
+        let img = self.image_for(path, Need::Contain(w, h))?;
         let (iw, ih) = (img.w.max(1) as f32, img.h.max(1) as f32);
         let k = (box_half[0] / iw).min(box_half[1] / ih);
         let half = [iw * k, ih * k];
@@ -386,7 +414,8 @@ impl Painter<'_> {
     /// numa caixa `box_wh` com recuo `pad` (x, baixo).
     #[allow(clippy::too_many_arguments)]
     pub fn image_contain_lb_xf(&mut self, z: u32, path: &Path, center: [f32; 2], half: [f32; 2], xf: [f32; 4], box_wh: [f32; 2], pad: [f32; 2], tint: [f32; 4]) -> bool {
-        let Some(img) = self.image(path) else { return false };
+        let (w, h) = Self::on_screen([box_wh[0] * 0.5, box_wh[1] * 0.5], xf);
+        let Some(img) = self.image_for(path, Need::Contain(w, h)) else { return false };
         let (iw, ih) = (img.w.max(1) as f32, img.h.max(1) as f32);
         let k = (box_wh[0] / iw).min(box_wh[1] / ih);
         let hs = [iw * k * 0.5, ih * k * 0.5];
@@ -502,13 +531,14 @@ impl Painter<'_> {
     // ───────────────────────── Vidro ─────────────────────────
 
     /// Fundo de vidro a partir de uma imagem cobrindo a tela inteira. `None` enquanto decodifica.
+    /// O vidro só mostra a imagem borrada: metade da resolução da tela dá o mesmo desfoque.
     pub fn image_backdrop(&mut self, path: &Path) -> Option<GlassBackdrop> {
-        let img = self.image(path)?;
-        let (iw, ih) = (img.w.max(1) as f32, img.h.max(1) as f32);
         let (vw, vh) = (self.viewport.0.max(1) as f32, self.viewport.1.max(1) as f32);
+        let img = self.image_for(path, Need::Cover(vw * 0.4, vh * 0.4))?;
+        let (iw, ih) = (img.tex.0.max(1) as f32, img.tex.1.max(1) as f32);
         Some(GlassBackdrop {
             texture: img.id,
-            size: (img.w, img.h),
+            size: img.tex,
             uv_rect: cover_uv((iw, ih), (vw, vh), (0.5, 0.5)),
             src_per_screen_px: 1.0 / (vw / iw).max(vh / ih).max(1e-4),
             content_hash: hash_str(&path.to_string_lossy()),

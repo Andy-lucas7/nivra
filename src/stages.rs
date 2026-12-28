@@ -45,6 +45,13 @@ impl GlassStages {
     /// Calcula os níveis dos vidros de `canvas` (depois de `Canvas::flush`) e troca o fundo dos
     /// aninhados por `snapshot(nível)`. Chamar antes de `GlassRenderer::flush`.
     pub fn assign(&mut self, layer: &mut GlassLayer, canvas: &Canvas, snapshot: impl Fn(u32) -> GlassBackdrop) {
+        self.measure(layer, canvas);
+        self.set_backdrops(layer, snapshot);
+    }
+
+    /// Só os níveis: quem precisa saber se há vidro aninhado antes de ter onde copiar o fundo
+    /// chama isto, consulta [`GlassStages::nested`] e termina com [`GlassStages::set_backdrops`].
+    pub fn measure(&mut self, layer: &GlassLayer, canvas: &Canvas) {
         let order = &canvas.stage_markers;
         let upright = |b: [f32; 4]| (b[0] - 1.0).abs() < 1e-3 && (b[3] - 1.0).abs() < 1e-3 && b[1].abs() < 1e-3 && b[2].abs() < 1e-3;
         self.level.clear();
@@ -71,11 +78,15 @@ impl GlassStages {
             list.clear();
         }
         for &m in order {
-            let l = self.level_of(m);
-            if l >= 1 {
-                layer.set_backdrop(m as usize, snapshot(l));
+            self.by_level[self.level_of(m) as usize].push(m);
+        }
+    }
+
+    pub fn set_backdrops(&self, layer: &mut GlassLayer, snapshot: impl Fn(u32) -> GlassBackdrop) {
+        for (level, list) in (0u32..).zip(&self.by_level).skip(1) {
+            for &m in list {
+                layer.set_backdrop(m as usize, snapshot(level));
             }
-            self.by_level[l as usize].push(m);
         }
     }
 
