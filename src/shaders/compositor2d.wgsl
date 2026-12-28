@@ -67,8 +67,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let inst = insts[ii];
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
     let hs = inst.center_half.zw;
-    let local = corner * (hs + vec2<f32>(inst.shape.z));
     let basis = mat2x2<f32>(inst.basis.xy, inst.basis.zw);
+    // Num eixo comprimido 1 px de tela vale mais unidades locais: a margem cresce junto, senão a
+    // metade de fora do antialias é cortada e a borda serrilha.
+    let squeeze = clamp(vec2<f32>(length(basis[0]), length(basis[1])), vec2<f32>(0.2), vec2<f32>(1.0));
+    let local = corner * (hs + vec2<f32>(inst.shape.z) / squeeze);
     // Perspectiva: `mode.z` = kv (2×f16), `mode.w` = off (2×f16). O ponto local p = off + local
     // (off = deslocamento deste quad até o pivô do card, na base do quad) fica a uma
     // profundidade relativa w = 1 + kv·p e é projetado em torno do pivô. Saindo com w no clip,
@@ -122,8 +125,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let inst = insts[in.idx];
     let hs = inst.center_half.zw;
     let radius = clamp(inst.shape.x, 0.0, min(hs.x, hs.y));
-    let aa = max(inst.extra.z, 1e-5);
     let d = sd_round_box(in.local, hs, radius);
+    // AA de 1 px de tela: num plano inclinado 1 px vale várias unidades locais, e a borda serrilha.
+    let aa = max(max(inst.extra.z, 1e-5), length(vec2<f32>(dpdx(d), dpdy(d))));
     let kind = inst.mode.x;
 
     var out = vec4<f32>(0.0);
