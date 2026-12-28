@@ -44,6 +44,8 @@ pub enum GradientKind {
     Linear = 1,
     Radial = 2,
     Sweep = 3,
+    /// Faixa de luz: ver [`QuadInstance::sheen`].
+    Sheen = 4,
 }
 
 /// Modos de blend suportados em hardware (alpha pré-multiplicado). Os demais modos do schema
@@ -195,6 +197,16 @@ impl QuadInstance {
     #[must_use]
     pub fn uv(mut self, uv_rect: [f32; 4]) -> Self {
         self.uv_rect = uv_rect;
+        self
+    }
+
+    /// Reflexo: uma faixa de luz que nasce em `from`, é `color` no meio do caminho e some em `to`
+    /// (pontos locais, a partir do centro do quad). Fora da faixa o quad é transparente.
+    #[must_use]
+    pub fn sheen(mut self, from: [f32; 2], to: [f32; 2], color: [f32; 4]) -> Self {
+        let clear = [color[0], color[1], color[2], 0.0];
+        self = self.color(clear).gradient(GradientKind::Sheen, color, [to[0] - from[0], to[1] - from[1]]);
+        self.uv_rect = [from[0], from[1], 1.0, 1.0];
         self
     }
 

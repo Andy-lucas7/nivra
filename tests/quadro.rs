@@ -242,3 +242,24 @@ fn imagem_reduzida_igual_a_inteira() {
     assert!(b * 3 < *a, "a redução não poupou memória");
     assert!(*worst <= 10 && mean < 0.3, "a redução mudou a imagem");
 }
+
+/// O reflexo clareia só a faixa por onde passa, some fora do card e anda da esquerda para a direita.
+#[test]
+fn reflexo_atravessa_o_card() {
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let mut row = |t: f32| -> Vec<u8> {
+        r.begin(SIZE);
+        r.back(1.0).sheen(5, Rect::new(100.0, 100.0, 400.0, 100.0), 12.0, t, [1.0, 1.0, 1.0, 0.5]);
+        r.finish();
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        let px = out.lock().unwrap();
+        (0..SIZE.0 as usize).map(|x| px[(150 * SIZE.0 as usize + x) * 4]).collect()
+    };
+    let peak = |row: &[u8]| (0..row.len()).max_by_key(|&x| row[x]).unwrap();
+    let (a, b) = (row(0.35), row(0.65));
+    assert!(peak(&a) + 100 < peak(&b), "{} → {}", peak(&a), peak(&b));
+    let top = a[peak(&a)];
+    assert!((120..=135).contains(&top), "meio da faixa: {top}");
+    assert!(a[..99].iter().chain(&a[501..]).all(|&v| v == 0), "vazou do card");
+    assert!(row(0.0).iter().chain(&row(1.0)).all(|&v| v < 8), "começa e termina fora do card");
+}

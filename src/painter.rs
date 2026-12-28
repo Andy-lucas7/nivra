@@ -297,6 +297,27 @@ impl Painter<'_> {
         self.push(z, TextureId::WHITE, q);
     }
 
+    /// Reflexo de vidro que atravessa `r` na diagonal: `t` = 0 ainda à esquerda dele, 1 já à direita.
+    pub fn sheen(&mut self, z: u32, r: Rect, radius: f32, t: f32, color: [f32; 4]) {
+        let q = self.shape(r);
+        let [cx, cy, hx, hy] = q.center_half;
+        self.sheen_xf(z, [cx, cy], [hx, hy], q.basis, radius * self.k, t, color);
+    }
+
+    /// O mesmo reflexo num card na base `xf` (medidas em px).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sheen_xf(&mut self, z: u32, center: [f32; 2], half: [f32; 2], xf: [f32; 4], radius: f32, t: f32, color: [f32; 4]) {
+        let (w, h) = (half[0] * 2.0, half[1] * 2.0);
+        let band = (w * 0.45).max(h * 1.2);
+        let x = (w + band * 2.0) * t - band - half[0];
+        let q = QuadInstance::new(center, half, xf, 1.0).radius(radius).sheen(
+            [x - band * 0.5, -half[1]],
+            [x + band * 0.5, h * 0.36 - half[1]],
+            color,
+        );
+        self.push(z, TextureId::WHITE, q);
+    }
+
     /// Gradiente do centro (`a`) para as pontas (`b`).
     pub fn radial(&mut self, z: u32, r: Rect, radius: f32, a: [f32; 4], b: [f32; 4]) {
         let q = self.shape(r).radius(radius * self.k).color(a).gradient(GradientKind::Radial, b, [1.0, 0.0]);
