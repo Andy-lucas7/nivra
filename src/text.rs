@@ -1196,6 +1196,9 @@ fn face_matches_family(face: &fontdb::FaceInfo, target_norm: &str) -> bool {
     false
 }
 
+/// Família, peso, largura e estilo com que o `cosmic-text` acha a face escolhida.
+type FaceMatch = (Option<String>, Weight, fontdb::Stretch, fontdb::Style);
+
 /// Ajusta `(family, weight, stretch, style)` para a face real mais próxima presente na família alvo.
 ///
 /// O `cosmic-text 0.12` rejeita famílias quando `face.stretch != attrs.stretch` (ex.: `Impact` tem
@@ -1207,7 +1210,7 @@ fn match_face_attrs(
     db: &fontdb::Database,
     family: Option<&str>,
     requested_weight: u16,
-) -> (Option<String>, Weight, fontdb::Stretch, fontdb::Style) {
+) -> FaceMatch {
     let clamped = requested_weight.clamp(1, 1000);
     let sans = Family::SansSerif;
     let target = match family {
@@ -1215,7 +1218,7 @@ fn match_face_attrs(
         None => db.family_name(&sans),
     };
     let target_norm = normalize(target);
-    let mut best: Option<(_, (Option<String>, Weight, fontdb::Stretch, fontdb::Style))> = None;
+    let mut best: Option<(_, FaceMatch)> = None;
     for face in db.faces() {
         let exact = face.families.iter().any(|(n, _)| n == target || normalize(n) == target_norm);
         if !exact && !face_matches_family(face, &target_norm) {

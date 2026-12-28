@@ -167,14 +167,36 @@ struct Pending {
     /// Último pedido dela (`ImageCache::tick`).
     asked: u64,
     /// Enquanto existir, ainda há quem queira a imagem: a fila pula os trabalhos sem dono.
+    needs: Arc<Needs>,
     _owner: Arc<()>,
+}
+
+/// Tamanhos pedidos para uma imagem ainda na fila: a mesma arte costuma aparecer em mais de um
+/// lugar do mesmo quadro, e assim o arquivo é decodificado uma vez só, para o maior deles.
+struct Needs(std::sync::Mutex<Vec<Need>>);
+
+impl Needs {
+    fn add(&self, need: Need) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !all.contains(&need) {
+            // Uma animação pede um tamanho novo por quadro: basta o último.
+            if all.len() >= 8 {
+                all.pop();
+            }
+            all.push(need);
+        }
+    }
+
+    fn level(&self, size: (u32, u32)) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| n.level(size)).min().unwrap_or(0)
+    }
 }
 
 struct Job {
     path: PathBuf,
     max_dim: u32,
     viewport: (u32, u32),
-    need: Need,
+    needs: Arc<Needs>,
     tx: mpsc::Sender<Option<DecodedImage>>,
     done: Arc<AtomicBool>,
     owner: Weak<()>,
@@ -208,7 +230,7 @@ fn pool() -> &'static Arc<Pool> {
                 if job.owner.strong_count() == 0 {
                     continue;
                 }
-                let decoded = ImageCache::decode(&job.path, job.max_dim, job.viewport, job.need);
+                let decoded = ImageCache::decode(&job.path, job.max_dim, job.viewport, &job.needs);
                 let delivered = job.tx.send(decoded).is_ok();
                 job.done.store(true, Ordering::Release);
                 if delivered {
@@ -295,6 +317,7 @@ impl ImageCache {
             return shown;
         };
         wait.asked = tick;
+        wait.needs.add(need);
         if self.uploads >= UPLOADS_PER_FRAME || self.upload_ms >= UPLOAD_MS_PER_FRAME {
             // Já subiu o bastante neste quadro: a imagem pronta espera o próximo.
             self.backlog = true;
@@ -426,17 +449,18 @@ impl ImageCache {
         let (tx, rx) = mpsc::channel();
         let pool = pool();
         let owner = Arc::new(());
+        let needs = Arc::new(Needs(std::sync::Mutex::new(vec![need])));
         pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push(Job {
             path: path.to_path_buf(),
             max_dim,
             viewport,
-            need,
+            needs: Arc::clone(&needs),
             tx,
             done: Arc::clone(&self.completed),
             owner: Arc::downgrade(&owner),
         });
         pool.ready.notify_one();
-        self.pending.insert(key, Pending { rx, asked: self.tick, _owner: owner });
+        self.pending.insert(key, Pending { rx, asked: self.tick, needs, _owner: owner });
     }
 
     /// Desiste do que saiu da tela antes de subir: cada imagem pronta guarda megabytes de pixels.
@@ -456,9 +480,9 @@ impl ImageCache {
     }
 
     /// Decodifica com limites (sem "bomba" de descompressão), reduz ao necessário para cobrir a
-    /// saída (`viewport`, px), ao máximo do device e a `need`, e pré-multiplica. Fora do loop de
+    /// saída (`viewport`, px), ao máximo do device e a `needs`, e pré-multiplica. Fora do loop de
     /// render.
-    fn decode(path: &Path, max: u32, viewport: (u32, u32), need: Need) -> Option<DecodedImage> {
+    fn decode(path: &Path, max: u32, viewport: (u32, u32), needs: &Needs) -> Option<DecodedImage> {
         let decoded = (|| -> image::ImageResult<image::DynamicImage> {
             let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
             let mut limits = image::Limits::default();
@@ -481,7 +505,7 @@ impl ImageCache {
         if k < 1.0 {
             full = (((w as f32 * k).ceil() as u32).max(1), ((h as f32 * k).ceil() as u32).max(1));
         }
-        let level = need.level(full);
+        let level = needs.level(full);
         let size = level_size(full, level);
         if full == (w, h) {
             // Mesma conta dos mips que a GPU faria: o que aparece na tela não muda.

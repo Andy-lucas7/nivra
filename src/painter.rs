@@ -360,9 +360,11 @@ impl Painter<'_> {
         self.images.get_for(path, need, self.viewport, self.compositor, self.device, self.queue)
     }
 
-    /// Tamanho em px da tela de uma caixa de meio tamanho `half` na base `xf`.
+    /// Tamanho em px da tela de uma caixa de meio tamanho `half` na base `xf`. Vale a escala do
+    /// eixo menos encurtado: virar uma caixa não troca a resolução da arte dela.
     fn on_screen(half: [f32; 2], xf: [f32; 4]) -> (f32, f32) {
-        (half[0] * 2.0 * xf[0].hypot(xf[1]), half[1] * 2.0 * xf[2].hypot(xf[3]))
+        let k = 2.0 * xf[0].hypot(xf[1]).max(xf[2].hypot(xf[3]));
+        (half[0] * k, half[1] * k)
     }
 
     /// Textura em `r` com o recorte `uv` e a tinta `tint`.

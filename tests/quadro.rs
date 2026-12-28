@@ -191,3 +191,54 @@ fn texturas_do_vidro_aninhado_saem_e_voltam() {
     show(&mut r, &mut s, &arts, f);
     assert!(before == *out.lock().unwrap());
 }
+
+/// Guardar só a redução que cabe no tamanho em que a imagem aparece não pode mudar o que se vê.
+#[test]
+fn imagem_reduzida_igual_a_inteira() {
+    let path = std::env::temp_dir().join(format!("nivra-teste-reducao-{}.png", std::process::id()));
+    image::RgbaImage::from_fn(2400, 800, |x, y| {
+        let (u, v) = (x as f32 / 2400.0, y as f32 / 800.0);
+        let wave = |f: f32| ((u * f).sin() * (v * f * 0.7).cos() * 0.5 + 0.5) * 235.0;
+        let ring = (((u - 0.5).hypot((v - 0.5) * 0.33) * 90.0) as u32).is_multiple_of(2);
+        image::Rgba([wave(40.0) as u8, wave(95.0) as u8, if ring { 230 } else { 40 }, 255])
+    })
+    .save(&path)
+    .unwrap();
+    let draw = |r: &mut Renderer, whole: bool| {
+        r.begin(SIZE);
+        let mut p = r.back(1.0);
+        let ready = !whole || p.image(&path).is_some();
+        p.backdrop = p.image_backdrop(&path);
+        p.glass_plate(1, Rect::new(0.0, 0.0, 640.0, 360.0), 0.0, GlassLook { blur: 26.0, ..Default::default() });
+        let mut all = ready & p.backdrop.is_some();
+        all &= p.image_cover(5, &path, Rect::new(20.0, 20.0, 80.0, 120.0), 8.0, [1.0; 4]);
+        all &= p.image_contain(5, &path, Rect::new(120.0, 20.0, 300.0, 200.0), [0.5, 0.5], [1.0; 4]).is_some();
+        // De lado, como a lombada e a frente das caixas.
+        all &= p.image_cover_xf(5, &path, [500.0, 180.0], [24.0, 60.0], [0.35, 0.05, 0.0, 1.0], 4.0, [1.0; 4]);
+        all &= p.image_cover_xf(5, &path, [250.0, 280.0], [75.0, 15.0], [0.0, 1.0, -1.0, 0.0], 4.0, [1.0; 4]);
+        r.finish();
+        all
+    };
+    let mut frames = Vec::new();
+    for whole in [true, false] {
+        let Some((mut r, mut s, out)) = screen() else { return };
+        while !draw(&mut r, whole) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        draw(&mut r, whole);
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        frames.push((out.lock().unwrap().clone(), r.images.bytes()));
+        if let Some(d) = std::env::var_os("NIVRA_DUMP") {
+            let _ = std::fs::write(PathBuf::from(d).join(format!("reducao_{whole}.bgra")), &frames.last().unwrap().0);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let [(whole, a), (small, b)] = &frames[..] else { unreachable!() };
+    let off: Vec<u8> = whole.iter().zip(small).map(|(x, y)| x.abs_diff(*y)).collect();
+    let mean = off.iter().map(|d| f64::from(*d)).sum::<f64>() / off.len() as f64;
+    let worst = off.iter().max().unwrap();
+    assert!(whole.chunks(4).any(|p| p[0] > 200), "nada foi desenhado");
+    eprintln!("reduzida: maior diferença {worst}, média {mean:.3}, {a} → {b} bytes");
+    assert!(b * 3 < *a, "a redução não poupou memória");
+    assert!(*worst <= 10 && mean < 0.3, "a redução mudou a imagem");
+}
