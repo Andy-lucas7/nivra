@@ -93,7 +93,7 @@ Ela preenche o espaço sem esticar. Enquanto carrega, a resposta é `false`, e v
 **Uma fonte sua**
 
 ```rust
-r.text.register_font_data(include_bytes!("MinhaFonte.ttf").to_vec());
+r.text.register_font_static(include_bytes!("MinhaFonte.ttf"));
 ```
 
 **Uma animação**

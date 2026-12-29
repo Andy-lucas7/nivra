@@ -25,7 +25,7 @@
 
 use crate::compositor::{BlendKind, Canvas, Compositor2D, QuadInstance, QuadKind, TextureId};
 use crate::geom::IDENTITY;
-use crate::glass::{hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer};
+use crate::glass::{hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer, GlassStats, LookKey};
 use crate::gpu::{FrameStatus, GpuContext, WindowSurface};
 use crate::images::ImageCache;
 use crate::painter::{Painter, TextTextures, Tools};
@@ -44,9 +44,14 @@ pub struct Renderer {
     front: Canvas,
     blit: Canvas,
     targets: Option<Targets>,
+    nested: Option<Nested>,
     back_glass: GlassStages,
     front_glass: GlassStages,
     frame_token: u64,
+    scene: SceneCache,
+    /// Redesenha a cena em todo quadro, mesmo parada. Serve para não deixar uma GPU integrada baixar
+    /// o clock entre uma animação e outra.
+    pub keep_busy: bool,
     pub gpu: GpuContext,
 }
 
@@ -55,10 +60,34 @@ struct Targets {
     size: (u32, u32),
     /// A cena.
     scene: Target,
-    /// Cópia do que já foi desenhado: fundo do vidro que fica dentro de outro vidro.
+}
+
+/// Texturas que só existem enquanto há vidro dentro de vidro.
+struct Nested {
+    size: (u32, u32),
+    /// Cópia do que já foi desenhado: fundo do vidro de dentro.
     snap: Target,
-    /// Palco da frente quando há vidro dentro de vidro (depois vai para a tela).
+    /// Palco da frente (depois vai para a tela).
     front: Target,
+    /// Quadros desde o último uso.
+    idle: u32,
+}
+
+/// Quadros sem vidro aninhado até soltar as texturas dele.
+const NESTED_IDLE_FRAMES: u32 = 240;
+/// De quantos em quantos quadros os textos fora de uso são soltos.
+const TEXT_SWEEP_FRAMES: u64 = 600;
+
+/// O que a textura da cena tem dentro agora. Se nada disso mudou, ela serve de novo.
+#[derive(Default)]
+struct SceneCache {
+    valid: bool,
+    /// Muda a cada vez que a cena é redesenhada: é o que diz ao blur se o dele ainda vale.
+    token: u64,
+    clear: [f32; 4],
+    rasters: u64,
+    glass: Vec<LookKey>,
+    next_glass: Vec<LookKey>,
 }
 
 struct Target {
@@ -88,9 +117,12 @@ impl Renderer {
             front: compositor.create_canvas(device),
             blit: compositor.create_canvas(device),
             targets: None,
+            nested: None,
             back_glass: GlassStages::new(),
             front_glass: GlassStages::new(),
             frame_token: 0,
+            scene: SceneCache::default(),
+            keep_busy: false,
             compositor,
             gpu,
         }
@@ -107,6 +139,31 @@ impl Renderer {
         self.glass.begin_build();
         self.layer.begin(size.0, size.1);
         self.images.begin_frame();
+        if self.text.begin_pass().is_multiple_of(TEXT_SWEEP_FRAMES) {
+            for slot in self.text.sweep_idle(TEXT_SWEEP_FRAMES) {
+                self.text_tex.release(&slot, &mut self.compositor);
+            }
+        }
+    }
+
+    /// Solta tudo o que dá para refazer: imagens, textos, blur e as texturas da janela. Para quando
+    /// ela some da tela; o próximo quadro carrega de novo só o que mostrar.
+    pub fn release_memory(&mut self) {
+        self.images.release_all(&mut self.compositor);
+        self.text.clear();
+        self.text_tex.clear(&mut self.compositor);
+        self.glass.release();
+        let (targets, nested) = (self.targets.take(), self.nested.take());
+        for id in targets.map(|t| t.scene.id).into_iter().chain(nested.into_iter().flat_map(|n| [n.snap.id, n.front.id])) {
+            self.compositor.release_texture(id);
+        }
+        self.scene.valid = false;
+        self.gpu.device().poll(wgpu::Maintain::Poll);
+    }
+
+    /// Contadores do blur (para medir: num quadro parado, `blur_passes` não anda).
+    pub fn glass_stats(&self) -> GlassStats {
+        self.glass.stats()
     }
 
     /// Pincel da cena, com `k` px por unidade. O vidro daqui precisa que você diga o que ele borra
@@ -185,23 +242,45 @@ impl Renderer {
     /// Fecha o desenho: manda à GPU só o que mudou.
     pub fn finish(&mut self) {
         let Some(t) = &self.targets else { return };
+        let (scene, size) = (t.scene.id, t.size);
         let full = |id: TextureId, canvas: &mut Canvas| {
-            let half = [t.size.0 as f32 * 0.5, t.size.1 as f32 * 0.5];
+            let half = [size.0 as f32 * 0.5, size.1 as f32 * 0.5];
             canvas.push(0, BlendKind::Normal, id, QuadInstance::new(half, half, IDENTITY, 1.0).kind(QuadKind::Opaque));
         };
         // A cena entra na frente como um quad de tela cheia, por baixo de tudo.
-        full(t.scene.id, &mut self.front);
-        let (device, queue) = (self.gpu.device(), self.gpu.queue());
-        self.text.flush(device, queue);
-        self.back.flush(&self.compositor, device, queue);
-        self.front.flush(&self.compositor, device, queue);
-        let snap = |tag: &str, level: u32| screen_backdrop(t.snap.id, t.size, hash_combine(hash_str(tag), u64::from(level)));
-        self.back_glass.assign(&mut self.layer, &self.back, |l| snap("nivra.snap.back", l));
-        self.front_glass.assign(&mut self.layer, &self.front, |l| snap("nivra.snap.front", l));
-        self.blit.begin(t.size.0, t.size.1);
-        full(t.front.id, &mut self.blit);
-        self.blit.flush(&self.compositor, device, queue);
-        self.glass.flush(&mut self.layer, device, queue);
+        full(scene, &mut self.front);
+        self.text.flush(self.gpu.device(), self.gpu.queue());
+        let back_changed = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+        self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+
+        self.back_glass.measure(&self.layer, &self.back);
+        self.front_glass.measure(&self.layer, &self.front);
+        self.ensure_nested(size, self.back_glass.nested() || self.front_glass.nested());
+        if let Some(n) = &self.nested {
+            let snap = |tag: &str, level: u32| screen_backdrop(n.snap.id, size, hash_combine(hash_str(tag), u64::from(level)));
+            self.back_glass.set_backdrops(&mut self.layer, |l| snap("nivra.snap.back", l));
+            self.front_glass.set_backdrops(&mut self.layer, |l| snap("nivra.snap.front", l));
+            if self.front_glass.nested() {
+                self.blit.begin(size.0, size.1);
+                full(n.front.id, &mut self.blit);
+                self.blit.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+            }
+        }
+        self.glass.flush(&mut self.layer, self.gpu.device(), self.gpu.queue());
+
+        // A cena guardada ainda serve? Só se os quads, os vidros e os textos dela são os mesmos.
+        let cache = &mut self.scene;
+        std::mem::swap(&mut cache.glass, &mut cache.next_glass);
+        cache.glass.clear();
+        for &m in &self.back.stage_markers {
+            let version = self.layer.backdrop_of(m as usize).map_or(0, |id| self.compositor.texture_version(id));
+            cache.glass.extend(self.layer.look(m as usize, version));
+        }
+        let rasters = self.text.rasters();
+        if back_changed || self.keep_busy || rasters != cache.rasters || cache.glass != cache.next_glass {
+            cache.valid = false;
+        }
+        cache.rasters = rasters;
     }
 
     /// Desenha o quadro fechado em `surface` e apresenta.
@@ -209,34 +288,44 @@ impl Renderer {
         self.frame_token = self.frame_token.wrapping_add(1);
         let Some(t) = &self.targets else { return FrameStatus::Retry };
         let gpu = StageGpu { device: self.gpu.device(), queue: self.gpu.queue(), frame_token: self.frame_token };
-        let (compositor, glass, layer) = (&self.compositor, &mut self.glass, &mut self.layer);
-        let (scene_version, snap_version) = (compositor.texture_version(t.scene.id), compositor.texture_version(t.snap.id));
+        let (compositor, glass, layer, cache) = (&self.compositor, &mut self.glass, &mut self.layer, &mut self.scene);
+        let nested = self.nested.as_ref();
+        let scene_version = compositor.texture_version(t.scene.id);
+        let snap = nested.map(|n| (n.snap.id, &n.snap.view, compositor.texture_version(n.snap.id)));
         let backdrop = |id: TextureId| {
             if id == t.scene.id {
-                Some((&t.scene.view, scene_version))
-            } else if id == t.snap.id {
-                Some((&t.snap.view, snap_version))
-            } else {
-                compositor.texture_view(id).map(|v| (v, compositor.texture_version(id)))
+                return Some((&t.scene.view, scene_version));
+            }
+            match snap {
+                Some((snap, view, version)) if id == snap => Some((view, version)),
+                _ => compositor.texture_view(id).map(|v| (v, compositor.texture_version(id))),
             }
         };
+        // Sem vidro aninhado a cópia nunca é feita: a própria cena ocupa o lugar no descritor.
+        let snapshot = nested.map_or(&t.scene.texture, |n| &n.snap.texture);
+        let to = StageTarget { texture: &t.scene.texture, view: &t.scene.view, snapshot, size: t.size, clear };
         surface.render_with(&self.gpu, |encoder, view| {
-            // 1) Cena numa textura.
             glass.begin_prepare();
-            self.back_glass.prepare_base(glass, layer, encoder, gpu, &backdrop);
-            let to = StageTarget { texture: &t.scene.texture, view: &t.scene.view, snapshot: &t.snap.texture, size: t.size, clear };
-            self.back_glass.render(compositor, glass, layer, encoder, gpu, &self.back, to, &backdrop);
+            // 1) Cena numa textura, se ela mudou.
+            if !cache.valid || cache.clear != clear {
+                self.back_glass.prepare_base(glass, layer, encoder, gpu, &backdrop);
+                self.back_glass.render(compositor, glass, layer, encoder, gpu, &self.back, to, &backdrop);
+                (cache.valid, cache.clear, cache.token) = (true, clear, cache.token.wrapping_add(1));
+            }
             // 2) Frente: a cena composta e o vidro que borra o que já está pronto neste quadro.
-            self.front_glass.prepare_base(glass, layer, encoder, gpu, &backdrop);
-            if self.front_glass.nested() {
-                let to = StageTarget { texture: &t.front.texture, view: &t.front.view, ..to };
-                self.front_glass.render(compositor, glass, layer, encoder, gpu, &self.front, to, &backdrop);
-                glass.finish_prepare();
-                compositor.render(encoder, view, clear, &self.blit);
-            } else {
-                glass.finish_prepare();
-                let (g, l) = (&*glass, &*layer);
-                compositor.render_with(encoder, view, clear, &self.front, |pass, marker| g.draw(l, pass, marker));
+            self.front_glass.prepare_base(glass, layer, encoder, StageGpu { frame_token: cache.token, ..gpu }, &backdrop);
+            match nested {
+                Some(n) if self.front_glass.nested() => {
+                    let to = StageTarget { texture: &n.front.texture, view: &n.front.view, ..to };
+                    self.front_glass.render(compositor, glass, layer, encoder, gpu, &self.front, to, &backdrop);
+                    glass.finish_prepare();
+                    compositor.render(encoder, view, clear, &self.blit);
+                }
+                _ => {
+                    glass.finish_prepare();
+                    let (g, l) = (&*glass, &*layer);
+                    compositor.render_with(encoder, view, clear, &self.front, |pass, marker| g.draw(l, pass, marker));
+                }
             }
         })
     }
@@ -254,38 +343,59 @@ impl Renderer {
         if self.targets.as_ref().is_some_and(|t| t.size == size) {
             return;
         }
-        let device = self.gpu.device();
-        let format = self.compositor.format();
-        let compositor = &mut self.compositor;
-        let mut make = |label: &str, usage: wgpu::TextureUsages, old: Option<TextureId>| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
+        let old = self.targets.as_ref().map(|t| t.scene.id);
+        let scene = make_target(&mut self.compositor, self.gpu.device(), "nivra_scene", DRAWN, size, old);
+        self.targets = Some(Targets { size, scene });
+        self.scene.valid = false;
+    }
+
+    /// Texturas do vidro aninhado: nascem no primeiro quadro que precisa delas e saem depois de um
+    /// tempo sem uso.
+    fn ensure_nested(&mut self, size: (u32, u32), needed: bool) {
+        if !needed {
+            let expired = self.nested.as_mut().is_some_and(|n| {
+                n.idle += 1;
+                n.idle > NESTED_IDLE_FRAMES || n.size != size
             });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let id = compositor.bind_view(device, old, &view);
-            Target { texture, view, id }
-        };
-        let old = self.targets.as_ref();
-        let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
-        let drawn = wgpu::TextureUsages::RENDER_ATTACHMENT | sampled | wgpu::TextureUsages::COPY_SRC;
-        let targets = Targets {
-            size,
-            scene: make("nivra_scene", drawn, old.map(|t| t.scene.id)),
-            snap: make("nivra_snapshot", sampled | wgpu::TextureUsages::COPY_DST, old.map(|t| t.snap.id)),
-            front: make("nivra_front", drawn, old.map(|t| t.front.id)),
-        };
-        self.targets = Some(targets);
+            if let Some(n) = self.nested.take_if(|_| expired) {
+                self.compositor.release_texture(n.snap.id);
+                self.compositor.release_texture(n.front.id);
+            }
+            return;
+        }
+        if let Some(n) = self.nested.as_mut().filter(|n| n.size == size) {
+            n.idle = 0;
+            return;
+        }
+        let old = self.nested.as_ref().map(|n| (n.snap.id, n.front.id));
+        let snap = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let snap = make_target(&mut self.compositor, self.gpu.device(), "nivra_snapshot", snap, size, old.map(|o| o.0));
+        let front = make_target(&mut self.compositor, self.gpu.device(), "nivra_front", DRAWN, size, old.map(|o| o.1));
+        self.nested = Some(Nested { size, snap, front, idle: 0 });
     }
 }
 
-/// Fundo de vidro que é uma textura do tamanho da tela, refeita a cada quadro.
+/// Usos de uma textura que é alvo, vira imagem e é copiada.
+const DRAWN: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING).union(wgpu::TextureUsages::COPY_SRC);
+
+/// Textura de `size` no formato da saída; `old` = id a reaproveitar.
+fn make_target(compositor: &mut Compositor2D, device: &wgpu::Device, label: &str, usage: wgpu::TextureUsages, size: (u32, u32), old: Option<TextureId>) -> Target {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: compositor.format(),
+        usage,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let id = compositor.bind_view(device, old, &view);
+    Target { texture, view, id }
+}
+
+/// Fundo de vidro que é uma textura do tamanho da tela, refeita durante os quadros.
 fn screen_backdrop(texture: TextureId, size: (u32, u32), content_hash: u64) -> GlassBackdrop {
     GlassBackdrop { texture, size, uv_rect: [0.0, 0.0, 1.0, 1.0], src_per_screen_px: 1.0, content_hash, live: true, opaque: true }
 }

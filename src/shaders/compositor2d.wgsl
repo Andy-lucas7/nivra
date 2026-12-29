@@ -38,7 +38,7 @@ struct Inst {
     shape: vec4<f32>,
     // xy = direção do gradiente (local), z = largura de AA (px locais), w = blur da sombra (px locais).
     extra: vec4<f32>,
-    // x = tipo, y = gradiente (0 none, 1 linear, 2 radial, 3 sweep).
+    // x = tipo, y = gradiente (0 none, 1 linear, 2 radial, 3 sweep, 4 faixa de luz).
     mode: vec4<u32>,
 };
 
@@ -113,6 +113,11 @@ fn gradient_t(inst: Inst, local: vec2<f32>) -> f32 {
     }
     if (kind == 2u) {
         return length(local / hs);
+    }
+    if (kind == 4u) {
+        // `uv_rect.xy` = começo da faixa, `dir` = vetor até o fim dela: 0 → 1 (meio) → 0.
+        let along = dot(local - inst.uv_rect.xy, dir) / max(dot(dir, dir), 1e-4);
+        return 1.0 - abs(2.0 * along - 1.0);
     }
     let a = atan2(local.y, local.x) - atan2(dir.y, dir.x);
     return fract(a / TAU + 1.0);

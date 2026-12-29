@@ -3,9 +3,9 @@
 //!
 //! Peças:
 //! - `BlurPyramid` (`shaders/glass_blur.wgsl`): Dual Kawase em 1/4, 1/8, 1/16, 1/32, 1/64 da
-//!   resolução da fonte. Os alvos só são recriados quando o tamanho da fonte muda (resize/troca de
-//!   asset). Resultado cacheado por `(content_hash, frame_token, blur quantizado, tamanho)` em 4
-//!   slots LRU; a cadeia de descida é reaproveitada entre blurs diferentes do mesmo frame.
+//!   resolução da fonte. Há um jogo de alvos por tamanho de fonte (a cena e a arte de fundo se
+//!   revezam no mesmo quadro sem recriar nada). Resultado cacheado por conteúdo, `frame_token` e
+//!   blur quantizado; a cadeia de descida é reaproveitada entre blurs diferentes do mesmo frame.
 //! - `GlyphMaps` (`shaders/glass_glyph.wgsl`): máscara do texto → blur de altura (2 passes
 //!   gaussianos) → Sobel empacotado `R=nx G=ny B=inclinação A=alpha`. Só roda quando o texto muda.
 //! - `GlassRenderer` (`shaders/glass.wgsl`): passe principal (placa SDF arredondada ou glifo) com
@@ -44,8 +44,12 @@ const GLYPH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Níveis da pirâmide: base ≤ 1080p, 1/2, 1/4, 1/8, 1/16.
 pub const MAX_LEVELS: usize = 5;
-/// Slots de resultado em cache (alvos de saída prontos para amostrar).
+/// Resultados de blur guardados entre frames, por tamanho de fonte.
 const RESULT_SLOTS: usize = 4;
+/// Blurs diferentes que um frame pode ter ao mesmo tempo, por tamanho de fonte.
+const MAX_RESULT_SLOTS: usize = 12;
+/// Pirâmides (tamanhos de fonte) guardadas entre frames: a cena, a arte de fundo e a que está saindo.
+const SIZE_SETS: usize = 3;
 /// Passes (slots de uniform) por frame; reiniciado em `GlassRenderer::prepare`.
 const MAX_PASS_SLOTS: usize = 64;
 
@@ -56,8 +60,6 @@ const SIGMA_PER_BLUR_PX: f32 = 0.52;
 /// Maior blur (px de fonte) quantizado na pirâmide (cobre 80 px em 4K).
 const MAX_BLUR_SRC_PX: f32 = 240.0;
 
-const GROUP_CACHE_LIMIT: usize = 96;
-const SRC_GROUP_CACHE_LIMIT: usize = 16;
 const MAX_GLYPH_DIM: u32 = 4096;
 
 // ───────────────────────── Hash ─────────────────────────
@@ -322,8 +324,9 @@ pub struct GlassRenderer {
     pipeline: wgpu::RenderPipeline,
     layer_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
-    groups: HashMap<GroupKey, wgpu::BindGroup>,
-    groups_epoch: u32,
+    /// Bind groups dos vidros, com o frame do último uso: os que sobram do anterior são soltos.
+    groups: HashMap<GroupKey, (wgpu::BindGroup, u64)>,
+    frame: u64,
     stats: GlassStats,
     /// `false` (modo Eco): sem pirâmide de blur; o vidro refrata o backdrop nítido.
     blur_enabled: bool,
@@ -434,7 +437,7 @@ impl GlassRenderer {
             layer_layout,
             tex_layout,
             groups: HashMap::new(),
-            groups_epoch: 0,
+            frame: 0,
             stats: GlassStats::default(),
             blur_enabled: true,
         }
@@ -534,6 +537,8 @@ impl GlassRenderer {
             groups: Vec::with_capacity(INITIAL_CAPACITY),
             gpu: Vec::with_capacity(INITIAL_CAPACITY),
             base_gpu: Vec::with_capacity(INITIAL_CAPACITY),
+            moved: false,
+            last_viewport: (0, 0),
         }
     }
 
@@ -548,8 +553,6 @@ impl GlassRenderer {
         for draw in &layer.draws {
             layer.gpu.push(GlassInstance::from_draw(draw));
         }
-        layer.base_gpu.clear();
-        layer.base_gpu.extend_from_slice(&layer.gpu);
         if layer.gpu.len() > layer.capacity {
             let capacity = layer.gpu.len().next_power_of_two();
             let (buffer, bind_group) = self.alloc_instances(device, &layer.globals, capacity);
@@ -557,24 +560,32 @@ impl GlassRenderer {
             layer.bind_group = bind_group;
             layer.capacity = capacity;
         }
-        if !layer.gpu.is_empty() {
-            queue.write_buffer(&layer.instances, 0, bytemuck::cast_slice(&layer.gpu));
+        if layer.moved || bytemuck::cast_slice::<_, u8>(&layer.gpu) != bytemuck::cast_slice::<_, u8>(&layer.base_gpu) {
+            if !layer.gpu.is_empty() {
+                queue.write_buffer(&layer.instances, 0, bytemuck::cast_slice(&layer.gpu));
+            }
+            layer.base_gpu.clear();
+            layer.base_gpu.extend_from_slice(&layer.gpu);
+            layer.moved = false;
         }
-        let globals = GlassGlobals {
-            viewport: [layer.viewport.0 as f32, layer.viewport.1 as f32],
-            _pad: [0.0; 2],
-        };
-        queue.write_buffer(&layer.globals, 0, bytemuck::bytes_of(&globals));
+        if layer.viewport != layer.last_viewport {
+            let globals = GlassGlobals {
+                viewport: [layer.viewport.0 as f32, layer.viewport.1 as f32],
+                _pad: [0.0; 2],
+            };
+            queue.write_buffer(&layer.globals, 0, bytemuck::bytes_of(&globals));
+            layer.last_viewport = layer.viewport;
+        }
     }
 
-    /// Inicia um frame de preparação de vidros (zera o anel de uniforms 1× por encoder).
+    /// Inicia um frame de preparação de vidros (zera o anel de uniforms 1× por encoder). O que for
+    /// preparado daqui até o próximo `begin_prepare` continua válido, em qualquer ordem de desenho.
     pub fn begin_prepare(&mut self) {
         self.ring.reset();
         self.blur.begin_frame();
-        if self.groups_epoch != self.blur.epoch {
-            self.groups.clear();
-            self.groups_epoch = self.blur.epoch;
-        }
+        let last = self.frame;
+        self.groups.retain(|_, g| g.1 >= last);
+        self.frame += 1;
     }
 
     /// Encerra o frame de preparação de vidros (varre mapas de glifo não usados).
@@ -599,12 +610,6 @@ impl GlassRenderer {
         B: Fn(TextureId) -> Option<(&'v wgpu::TextureView, u64)>,
         M: Fn(&str) -> Option<&'v wgpu::TextureView>,
     {
-        self.blur.begin_frame();
-        if self.groups_epoch != self.blur.epoch {
-            self.groups.clear();
-            self.groups_epoch = self.blur.epoch;
-        }
-
         for &marker in markers {
             let index = marker as usize;
             if index >= layer.draws.len() {
@@ -717,20 +722,15 @@ impl GlassRenderer {
             glyph_uid = uid;
         }
 
-        let blur_key = match (blur_handle, self.blur.targets.as_ref()) {
-            (Some(h), Some(_)) => (u64::from(self.blur.epoch) << 8) | (h.slot as u64 + 1),
-            _ => 0,
-        };
         let key = GroupKey {
             tex_raw,
             tex_version: version,
-            blur: blur_key,
+            blur: blur_handle.map_or(0, |h| h.uid),
             glyph: glyph_uid,
         };
-        if !self.groups.contains_key(&key) {
-            if self.groups.len() >= GROUP_CACHE_LIMIT {
-                self.groups.clear();
-            }
+        if let Some(g) = self.groups.get_mut(&key) {
+            g.1 = self.frame;
+        } else {
             let blur_view = blur_handle.and_then(|h| self.blur.view(h)).unwrap_or(sharp);
             let glyph_view = if glyph_uid != 0 {
                 draw.glyph
@@ -762,7 +762,7 @@ impl GlassRenderer {
                     },
                 ],
             });
-            self.groups.insert(key, group);
+            self.groups.insert(key, (group, self.frame));
         }
         layer.groups[index] = Some(key);
     }
@@ -773,7 +773,7 @@ impl GlassRenderer {
         let Some(Some(key)) = layer.groups.get(index) else {
             return;
         };
-        let Some(group) = self.groups.get(key) else {
+        let Some((group, _)) = self.groups.get(key) else {
             return;
         };
         pass.set_pipeline(&self.pipeline);

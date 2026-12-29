@@ -1,11 +1,16 @@
 //! Imagens: decodificação em thread com limites, redução à saída e upload com mips.
 //! Quem desenha pede a textura com `ImageCache::get` a cada quadro e recebe `None` enquanto a
 //! decodificação não terminou. Caminhos de `bake::baked_path` são desenhados na GPU.
+//!
+//! Uma imagem de tela cheia mostrada numa miniatura não ocupa a memória da tela cheia: quem pede
+//! diz o tamanho em que ela aparece ([`Need`]) e o cache guarda só a redução (metade, um quarto…)
+//! que a GPU usaria dos mips dela. Se depois ela aparecer maior, a redução maior é carregada e a
+//! menor segue na tela até lá.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 
 use crate::bake::{BackdropBlur, Baker, Recipe, SourceImage, BAKED};
 use crate::compositor::{Compositor2D, TextureId};
@@ -13,8 +18,49 @@ use crate::compositor::{Compositor2D, TextureId};
 #[derive(Clone, Copy)]
 pub struct ImageEntry {
     pub id: TextureId,
+    /// Tamanho da imagem (para proporção e recorte), mesmo que a textura seja uma redução dela.
     pub w: u32,
     pub h: u32,
+    /// Tamanho da textura.
+    pub tex: (u32, u32),
+}
+
+/// Em que tamanho a imagem vai aparecer, em px da tela.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Need {
+    /// Inteira, como veio (até o tamanho que cobre a saída).
+    Full,
+    /// Cobrindo uma caixa.
+    Cover(f32, f32),
+    /// Inteira dentro de uma caixa.
+    Contain(f32, f32),
+}
+
+/// Reduções guardadas: inteira, 1/2, 1/4, 1/8 e 1/16.
+const LEVELS: usize = 5;
+/// Folga sobre o tamanho pedido: a imagem em perspectiva ou crescendo num toque passa um pouco dele.
+const NEED_MARGIN: f32 = 1.15;
+
+impl Need {
+    /// Menor redução de uma imagem `w`×`h` que ainda tem pelo menos um texel por px da tela.
+    fn level(self, (w, h): (u32, u32)) -> usize {
+        let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+        let scale = match self {
+            Need::Full => return 0,
+            Need::Cover(bw, bh) => (bw / w).max(bh / h),
+            Need::Contain(bw, bh) => (bw / w).min(bh / h),
+        } * NEED_MARGIN;
+        let mut level = 0;
+        while level + 1 < LEVELS && scale * ((2 << level) as f32) <= 1.0 {
+            level += 1;
+        }
+        level
+    }
+}
+
+/// Tamanho da redução `level` (como o mip de mesmo número).
+fn level_size((w, h): (u32, u32), level: usize) -> (u32, u32) {
+    ((w >> level).max(1), (h >> level).max(1))
 }
 
 /// Teto de memória da decodificação de uma imagem (bytes).
@@ -52,25 +98,57 @@ pub fn set_image_waker(waker: ImageWaker) {
 
 /// Pixels RGBA8 pré-multiplicados prontos para upload.
 struct DecodedImage {
-    pub w: u32,
-    pub h: u32,
+    /// Tamanho da imagem inteira e a redução que veio.
+    full: (u32, u32),
+    level: usize,
+    size: (u32, u32),
     rgba: Vec<u8>,
+}
+
+/// Uma redução na GPU.
+struct Loaded {
+    id: TextureId,
+    size: (u32, u32),
+    /// Último pedido (`ImageCache::tick`).
+    used: u64,
+}
+
+impl Loaded {
+    /// Bytes na GPU (RGBA + mips ≈ 4/3).
+    fn bytes(&self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1) * 16 / 3
+    }
+}
+
+#[derive(Default)]
+struct Image {
+    full: (u32, u32),
+    levels: [Option<Loaded>; LEVELS],
+}
+
+impl Image {
+    /// A redução `want`; sem ela, a melhor que houver: uma maior, senão a menos reduzida.
+    fn best(&self, want: usize) -> Option<usize> {
+        let has = |l: &usize| self.levels[*l].is_some();
+        (0..=want).rev().find(has).or_else(|| (want + 1..LEVELS).find(has))
+    }
 }
 
 /// Imagens: decodificadas em threads (nunca no loop de render) e enviadas à GPU no primeiro
 /// `get` depois de prontas. Enquanto decodifica, `get` devolve `None`.
 #[derive(Default)]
 pub struct ImageCache {
-    loaded: HashMap<String, ImageEntry>,
+    loaded: HashMap<String, Image>,
     failed: HashSet<String>,
-    pending: HashMap<String, mpsc::Receiver<Option<DecodedImage>>>,
+    pending: HashMap<String, Pending>,
     /// Alguma decodificação terminou desde o último `take_completed`.
     completed: Arc<AtomicBool>,
-    /// Contador de pedidos e o último pedido de cada imagem (para soltar as mais antigas).
+    /// Contador de pedidos (para soltar as imagens mais antigas).
     tick: u64,
-    last_use: HashMap<String, u64>,
-    /// Bytes de textura vivos (RGBA + mips ≈ 4/3).
+    /// Bytes de textura vivos e o teto deles (`None` = `auto_budget` da saída).
     bytes: u64,
+    budget: Option<u64>,
+    viewport: (u32, u32),
     /// Envios à GPU feitos no quadro atual (o limite evita um quadro longo ao abrir a biblioteca).
     uploads: u32,
     upload_ms: f32,
@@ -84,7 +162,46 @@ pub struct ImageCache {
 const UPLOADS_PER_FRAME: u32 = 3;
 const UPLOAD_MS_PER_FRAME: f32 = 4.0;
 
-type Job = (PathBuf, u32, (u32, u32), mpsc::Sender<Option<DecodedImage>>, Arc<AtomicBool>);
+/// Imagem na fila, decodificando ou pronta esperando a vez de subir para a GPU.
+struct Pending {
+    rx: mpsc::Receiver<Option<DecodedImage>>,
+    /// Último pedido dela (`ImageCache::tick`).
+    asked: u64,
+    /// Enquanto existir, ainda há quem queira a imagem: a fila pula os trabalhos sem dono.
+    needs: Arc<Needs>,
+    _owner: Arc<()>,
+}
+
+/// Tamanhos pedidos para uma imagem ainda na fila: a mesma arte costuma aparecer em mais de um
+/// lugar do mesmo quadro, e assim o arquivo é decodificado uma vez só, para o maior deles.
+struct Needs(std::sync::Mutex<Vec<Need>>);
+
+impl Needs {
+    fn add(&self, need: Need) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !all.contains(&need) {
+            // Uma animação pede um tamanho novo por quadro: basta o último.
+            if all.len() >= 8 {
+                all.pop();
+            }
+            all.push(need);
+        }
+    }
+
+    fn level(&self, size: (u32, u32)) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| n.level(size)).min().unwrap_or(0)
+    }
+}
+
+struct Job {
+    path: PathBuf,
+    max_dim: u32,
+    viewport: (u32, u32),
+    needs: Arc<Needs>,
+    tx: mpsc::Sender<Option<DecodedImage>>,
+    done: Arc<AtomicBool>,
+    owner: Weak<()>,
+}
 
 /// Fila de decodificação com poucas threads fixas. Antes cada imagem abria uma thread: uma
 /// biblioteca grande lançava dezenas de decodificações juntas, disputava a CPU com o loop de
@@ -111,10 +228,12 @@ fn pool() -> &'static Arc<Pool> {
                         q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                let (path, max_dim, viewport, tx, done) = job;
-                let decoded = ImageCache::decode(&path, max_dim, viewport);
-                let delivered = tx.send(decoded).is_ok();
-                done.store(true, Ordering::Release);
+                if job.owner.strong_count() == 0 {
+                    continue;
+                }
+                let decoded = ImageCache::decode(&job.path, job.max_dim, job.viewport, &job.needs);
+                let delivered = job.tx.send(decoded).is_ok();
+                job.done.store(true, Ordering::Release);
                 if delivered {
                     if let Some(wake) = IMAGE_WAKER.get() {
                         wake();
@@ -126,16 +245,32 @@ fn pool() -> &'static Arc<Pool> {
     })
 }
 
-/// Teto de memória de imagens na GPU/RAM: acima disso as menos usadas recentemente saem.
-const BUDGET_BYTES: u64 = 640 * 1024 * 1024;
+/// Teto padrão de memória das imagens: 16 telas cheias da saída (127 MB em 1080p), entre 96 e
+/// 384 MB. Acima dele as menos usadas recentemente saem.
+fn auto_budget((w, h): (u32, u32)) -> u64 {
+    (u64::from(w) * u64::from(h) * 4 * 16).clamp(96 << 20, 384 << 20)
+}
 /// Nada pedido nos últimos pedidos (≈ vários quadros) é solto: ainda pode estar na tela.
 const KEEP_RECENT: u64 = 6000;
+/// Imagens esperando que ficam guardadas mesmo sem ninguém pedir (rolagem que vai e volta).
+const PENDING_IDLE: usize = 12;
 
 impl ImageCache {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Teto de memória de GPU das imagens. As que estão na tela ficam, mesmo que passem dele.
+    pub fn set_budget(&mut self, bytes: u64) {
+        self.budget = Some(bytes);
+    }
+
+    /// Bytes de GPU ocupados pelas imagens.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// A imagem inteira.
     pub fn get(
         &mut self,
         path: &Path,
@@ -144,62 +279,90 @@ impl ImageCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<ImageEntry> {
+        self.get_for(path, Need::Full, viewport, compositor, device, queue)
+    }
+
+    /// A imagem para aparecer no tamanho `need`.
+    pub fn get_for(
+        &mut self,
+        path: &Path,
+        need: Need,
+        viewport: (u32, u32),
+        compositor: &mut Compositor2D,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<ImageEntry> {
         let key = path.to_string_lossy();
+        self.viewport = viewport;
         self.tick += 1;
-        if let Some(entry) = self.loaded.get(&*key) {
-            let e = *entry;
-            if let Some(t) = self.last_use.get_mut(&*key) {
-                *t = self.tick;
+        let tick = self.tick;
+        // O que já dá para mostrar, e se serve de vez ou só enquanto a redução maior não chega.
+        let mut shown = None;
+        if let Some(img) = self.loaded.get_mut(&*key) {
+            let want = need.level(img.full);
+            if let Some((level, l)) = img.best(want).and_then(|l| Some((l, img.levels[l].as_mut()?))) {
+                l.used = tick;
+                let entry = ImageEntry { id: l.id, w: img.full.0, h: img.full.1, tex: l.size };
+                if level <= want {
+                    return Some(entry);
+                }
+                shown = Some(entry);
             }
-            return Some(e);
         }
         if self.failed.contains(&*key) {
-            return None;
+            return shown;
         }
         let key = key.into_owned();
         if let Some(spec) = key.strip_prefix(BAKED) {
             let spec = spec.to_string();
             return self.bake(key, &spec, viewport, compositor, device, queue);
         }
-        let Some(rx) = self.pending.get(&key) else {
-            self.spawn_decode(path, key, compositor.max_texture_dim(), viewport);
-            return None;
+        let Some(wait) = self.pending.get_mut(&key) else {
+            self.spawn_decode(path, key, compositor.max_texture_dim(), viewport, need);
+            return shown;
         };
+        wait.asked = tick;
+        wait.needs.add(need);
         if self.uploads >= UPLOADS_PER_FRAME || self.upload_ms >= UPLOAD_MS_PER_FRAME {
             // Já subiu o bastante neste quadro: a imagem pronta espera o próximo.
             self.backlog = true;
-            return None;
+            return shown;
         }
-        let decoded = match rx.try_recv() {
+        let decoded = match wait.rx.try_recv() {
             Ok(decoded) => decoded,
-            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Empty) => return shown,
             // Thread caiu (pânico no decoder): trata como falha.
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         self.pending.remove(&key);
         let t0 = std::time::Instant::now();
-        let entry = decoded.and_then(|img| {
+        let loaded = decoded.and_then(|img| {
             compositor
-                .create_texture_rgba_mipped(device, queue, img.w, img.h, &img.rgba)
-                .map(|id| ImageEntry { id, w: img.w, h: img.h })
+                .create_texture_rgba_mipped(device, queue, img.size.0, img.size.1, &img.rgba)
+                .map(|id| (img.full, img.level, Loaded { id, size: img.size, used: tick }))
         });
         self.uploads += 1;
         self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
-        match entry {
-            Some(entry) => Some(self.keep(key, entry, compositor)),
+        match loaded {
+            Some((full, level, l)) => Some(self.keep(key, full, level, l, compositor)),
             None => {
                 eprintln!("[nivra] imagem não carregou: {}", path.display());
                 self.failed.insert(key);
-                None
+                shown
             }
         }
     }
 
-    fn keep(&mut self, key: String, entry: ImageEntry, compositor: &mut Compositor2D) -> ImageEntry {
-        self.bytes += entry.w as u64 * entry.h as u64 * 16 / 3;
-        self.last_use.insert(key.clone(), self.tick);
-        self.loaded.insert(key, entry);
-        self.evict(compositor);
+    fn keep(&mut self, key: String, full: (u32, u32), level: usize, l: Loaded, compositor: &mut Compositor2D) -> ImageEntry {
+        let entry = ImageEntry { id: l.id, w: full.0, h: full.1, tex: l.size };
+        self.bytes += l.bytes();
+        let img = self.loaded.entry(key).or_default();
+        img.full = full;
+        if let Some(old) = img.levels[level].replace(l) {
+            self.bytes = self.bytes.saturating_sub(old.bytes());
+            compositor.release_texture(old.id);
+        }
+        self.trim(self.budget.unwrap_or(auto_budget(self.viewport)), compositor);
         entry
     }
 
@@ -219,7 +382,7 @@ impl ImageCache {
         };
         let mut source = None;
         if let Some(want) = recipe.source(args) {
-            match self.get(&want.path, viewport, compositor, device, queue) {
+            match self.get_for(&want.path, want.need, viewport, compositor, device, queue) {
                 Some(e) => source = compositor.texture_view(e.id).map(|v| SourceImage { view: v.clone(), width: e.w, height: e.h }),
                 None => {
                     if !self.failed.contains(&*want.path.to_string_lossy()) {
@@ -232,7 +395,7 @@ impl ImageCache {
                 }
             }
         }
-        if self.uploads >= UPLOADS_PER_FRAME {
+        if self.uploads >= UPLOADS_PER_FRAME || self.upload_ms >= UPLOAD_MS_PER_FRAME {
             self.backlog = true;
             return None;
         }
@@ -243,7 +406,7 @@ impl ImageCache {
             self.failed.insert(key);
             return None;
         };
-        Some(self.keep(key, ImageEntry { id, w, h }, compositor))
+        Some(self.keep(key, (w, h), 0, Loaded { id, size: (w, h), used: self.tick }, compositor))
     }
 
     /// Captura de tela (RGBA opaco) desfocada na GPU, para servir de fundo. A textura devolvida é
@@ -256,41 +419,74 @@ impl ImageCache {
         out.map(|o| o.0)
     }
 
-    /// Solta as imagens mais antigas enquanto passar do teto (as da tela agora ficam).
-    fn evict(&mut self, compositor: &mut Compositor2D) {
-        while self.bytes > BUDGET_BYTES {
-            let oldest = self
-                .last_use
-                .iter()
-                .filter(|(_, t)| self.tick.saturating_sub(**t) > KEEP_RECENT)
-                .min_by_key(|(_, t)| **t)
-                .map(|(k, _)| k.clone());
-            let Some(k) = oldest else { break };
-            self.last_use.remove(&k);
-            if let Some(e) = self.loaded.remove(&k) {
-                self.bytes = self.bytes.saturating_sub(e.w as u64 * e.h as u64 * 16 / 3);
-                compositor.release_texture(e.id);
+    /// Solta as imagens mais antigas enquanto passar de `budget` bytes (as da tela agora ficam).
+    pub fn trim(&mut self, budget: u64, compositor: &mut Compositor2D) {
+        if self.bytes <= budget {
+            return;
+        }
+        let tick = self.tick;
+        let mut old: Vec<(u64, String, usize)> = Vec::new();
+        for (key, img) in &self.loaded {
+            for (level, l) in img.levels.iter().enumerate() {
+                if let Some(l) = l.as_ref().filter(|l| tick.saturating_sub(l.used) > KEEP_RECENT) {
+                    old.push((l.used, key.clone(), level));
+                }
+            }
+        }
+        old.sort_unstable();
+        for (_, key, level) in old {
+            if self.bytes <= budget {
+                break;
+            }
+            let Some(img) = self.loaded.get_mut(&key) else { continue };
+            if let Some(l) = img.levels[level].take() {
+                self.bytes = self.bytes.saturating_sub(l.bytes());
+                compositor.release_texture(l.id);
+            }
+            if img.levels.iter().all(Option::is_none) {
+                self.loaded.remove(&key);
             }
         }
     }
 
-    fn spawn_decode(&mut self, path: &Path, key: String, max_dim: u32, viewport: (u32, u32)) {
+    fn spawn_decode(&mut self, path: &Path, key: String, max_dim: u32, viewport: (u32, u32), need: Need) {
         let (tx, rx) = mpsc::channel();
         let pool = pool();
-        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), max_dim, viewport, tx, Arc::clone(&self.completed)));
+        let owner = Arc::new(());
+        let needs = Arc::new(Needs(std::sync::Mutex::new(vec![need])));
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push(Job {
+            path: path.to_path_buf(),
+            max_dim,
+            viewport,
+            needs: Arc::clone(&needs),
+            tx,
+            done: Arc::clone(&self.completed),
+            owner: Arc::downgrade(&owner),
+        });
         pool.ready.notify_one();
-        self.pending.insert(key, rx);
+        self.pending.insert(key, Pending { rx, asked: self.tick, needs, _owner: owner });
+    }
+
+    /// Desiste do que saiu da tela antes de subir: cada imagem pronta guarda megabytes de pixels.
+    fn drop_stale(&mut self) {
+        if self.pending.len() <= PENDING_IDLE {
+            return;
+        }
+        let tick = self.tick;
+        self.pending.retain(|_, p| tick.saturating_sub(p.asked) <= KEEP_RECENT);
     }
 
     /// Zera o orçamento de envios à GPU; chamar uma vez por quadro, antes de desenhar.
     pub fn begin_frame(&mut self) {
+        self.drop_stale();
         self.uploads = 0;
         self.upload_ms = 0.0;
     }
 
     /// Decodifica com limites (sem "bomba" de descompressão), reduz ao necessário para cobrir a
-    /// saída (`viewport`, px) e ao máximo do device, e pré-multiplica. Fora do loop de render.
-    fn decode(path: &Path, max: u32, viewport: (u32, u32)) -> Option<DecodedImage> {
+    /// saída (`viewport`, px), ao máximo do device e a `needs`, e pré-multiplica. Fora do loop de
+    /// render.
+    fn decode(path: &Path, max: u32, viewport: (u32, u32), needs: &Needs) -> Option<DecodedImage> {
         let decoded = (|| -> image::ImageResult<image::DynamicImage> {
             let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
             let mut limits = image::Limits::default();
@@ -309,13 +505,21 @@ impl ImageCache {
         };
         let (w, h) = img.dimensions();
         let k = image_target_scale((w, h), viewport, max);
+        let mut full = (w, h);
         if k < 1.0 {
-            let nw = ((w as f32 * k).ceil() as u32).max(1);
-            let nh = ((h as f32 * k).ceil() as u32).max(1);
-            img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::CatmullRom);
+            full = (((w as f32 * k).ceil() as u32).max(1), ((h as f32 * k).ceil() as u32).max(1));
         }
-        let (w, h) = img.dimensions();
-        for px in img.chunks_exact_mut(4) {
+        let level = needs.level(full);
+        let size = level_size(full, level);
+        if full == (w, h) {
+            // Mesma conta dos mips que a GPU faria: o que aparece na tela não muda.
+            for l in 1..=level {
+                img = halve(&img, level_size(full, l));
+            }
+        } else {
+            img = image::imageops::resize(&img, size.0, size.1, image::imageops::FilterType::CatmullRom);
+        }
+        for px in img.as_chunks_mut::<4>().0 {
             let a = u32::from(px[3]);
             if a != 255 {
                 for c in &mut px[..3] {
@@ -323,7 +527,7 @@ impl ImageCache {
                 }
             }
         }
-        Some(DecodedImage { w, h, rgba: img.into_raw() })
+        Some(DecodedImage { full, level, size, rgba: img.into_raw() })
     }
 
     /// `true` uma vez por lote de decodificações concluídas (o rebuild as envia à GPU).
@@ -333,13 +537,78 @@ impl ImageCache {
     }
 
     pub fn release_all(&mut self, compositor: &mut Compositor2D) {
-        for (_, entry) in self.loaded.drain() {
-            compositor.release_texture(entry.id);
+        for l in self.loaded.drain().flat_map(|(_, img)| img.levels).flatten() {
+            compositor.release_texture(l.id);
         }
-        self.last_use.clear();
         self.bytes = 0;
         self.failed.clear();
         // Threads em curso terminam sozinhas (o envio falha com o receptor descartado).
         self.pending.clear();
+    }
+}
+
+/// Metade da imagem, com o mesmo filtro bilinear do `mipgen`, pesando a cor pelo alpha.
+fn halve(img: &image::RgbaImage, (w, h): (u32, u32)) -> image::RgbaImage {
+    let (sw, sh) = img.dimensions();
+    let src = img.as_raw();
+    // Vizinhos e peso (em 1/256) de cada coluna e linha de saída.
+    let taps = |dst: u32, len: u32| -> Vec<(usize, usize, u32)> {
+        (0..dst)
+            .map(|i| {
+                let c = ((i as f32 + 0.5) * len as f32 / dst as f32 - 0.5).max(0.0);
+                let a = (c as u32).min(len - 1);
+                (a as usize, (a + 1).min(len - 1) as usize, ((c - a as f32) * 256.0).round() as u32)
+            })
+            .collect()
+    };
+    let (xs, ys) = (taps(w, sw), taps(h, sh));
+    let row = sw as usize * 4;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for &(y0, y1, fy) in &ys {
+        let (top, bottom) = (&src[y0 * row..][..row], &src[y1 * row..][..row]);
+        for &(x0, x1, fx) in &xs {
+            let px = [&top[x0 * 4..][..4], &top[x1 * 4..][..4], &bottom[x0 * 4..][..4], &bottom[x1 * 4..][..4]];
+            let weight = [(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy];
+            let alpha: u64 = (0..4).map(|i| u64::from(weight[i]) * u64::from(px[i][3])).sum();
+            for c in 0..3 {
+                let sum: u64 = (0..4).map(|i| u64::from(weight[i]) * u64::from(px[i][3]) * u64::from(px[i][c])).sum();
+                out.push((sum + alpha / 2).checked_div(alpha).unwrap_or(0) as u8);
+            }
+            out.push(((alpha + 32_768) >> 16) as u8);
+        }
+    }
+    image::RgbaImage::from_raw(w, h, out).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reducao_nunca_fica_menor_que_o_pedido() {
+        let hero = (3345, 1080);
+        assert_eq!(Need::Full.level(hero), 0);
+        assert_eq!(Need::Cover(1920.0, 1080.0).level(hero), 0);
+        // Lombada da Estante: 756 px de altura por 86 de largura, deitada.
+        let l = Need::Cover(756.0, 86.0).level(hero);
+        assert_eq!(l, 1);
+        assert_eq!(Need::Cover(360.0, 86.0).level(hero), 3);
+        for need in [Need::Cover(300.0, 40.0), Need::Contain(500.0, 200.0), Need::Cover(1.0, 1.0)] {
+            let (w, h) = level_size(hero, need.level(hero));
+            let (Need::Cover(bw, bh) | Need::Contain(bw, bh)) = need else { unreachable!() };
+            assert!(w as f32 >= bw.min(hero.0 as f32) * 0.99 || h as f32 >= bh, "{need:?} {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn metade_e_a_media_de_quatro() {
+        let img = image::RgbaImage::from_fn(4, 2, |x, y| image::Rgba([(x * 40 + y * 10) as u8, 0, 255, 255]));
+        let half = halve(&img, (2, 1));
+        assert_eq!(half.dimensions(), (2, 1));
+        assert_eq!(half.get_pixel(0, 0).0, [25, 0, 255, 255]);
+        assert_eq!(half.get_pixel(1, 0).0, [105, 0, 255, 255]);
+        // O transparente não escurece a borda.
+        let img = image::RgbaImage::from_fn(2, 2, |x, _| if x == 0 { image::Rgba([200, 200, 200, 255]) } else { image::Rgba([0, 0, 0, 0]) });
+        assert_eq!(halve(&img, (1, 1)).get_pixel(0, 0).0, [200, 200, 200, 128]);
     }
 }

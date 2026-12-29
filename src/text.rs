@@ -244,6 +244,9 @@ pub struct TextSystem {
     fallback_loaded: bool,
     slots: HashMap<String, TextSlot>,
     stretcher: Option<Box<dyn GlyphStretcher>>,
+    /// Última geração de textura entregue: nenhum slot repete a de outro, nem a de um já solto.
+    last_tex_gen: u64,
+    rasters: u64,
     serial: u64,
     max_texture_dim: u32,
 }
@@ -273,6 +276,8 @@ impl TextSystem {
             fallback_loaded: false,
             slots: HashMap::new(),
             stretcher: None,
+            last_tex_gen: 0,
+            rasters: 0,
             serial: 0,
             max_texture_dim: device.limits().max_texture_dimension_2d,
         }
@@ -334,6 +339,12 @@ impl TextSystem {
     /// Carrega uma fonte de memória (ex.: extraída de um `.prism`).
     pub fn register_font_data(&mut self, data: Vec<u8>) {
         self.font_system.db_mut().load_font_data(data);
+        self.fonts_changed();
+    }
+
+    /// Usa uma fonte embutida no executável (`include_bytes!`) sem copiá-la para a RAM.
+    pub fn register_font_static(&mut self, data: &'static [u8]) {
+        self.font_system.db_mut().load_font_source(fontdb::Source::Binary(std::sync::Arc::new(data)));
         self.fonts_changed();
     }
 
@@ -484,6 +495,26 @@ impl TextSystem {
     pub fn sweep(&mut self, serial: u64, belongs: impl Fn(&str) -> bool) {
         self.slots
             .retain(|key, slot| !belongs(key) || slot.used_serial == serial);
+    }
+
+    /// Solta os slots sem uso nas últimas `passes` passadas e devolve as chaves deles.
+    pub fn sweep_idle(&mut self, passes: u64) -> Vec<String> {
+        let oldest = self.serial.saturating_sub(passes);
+        let mut dead = Vec::new();
+        self.slots.retain(|key, slot| {
+            let keep = slot.used_serial >= oldest;
+            if !keep {
+                dead.push(key.clone());
+            }
+            keep
+        });
+        dead
+    }
+
+    /// Quantos textos já foram rasterizados. Se não andou entre dois quadros, nenhuma textura de
+    /// texto foi reescrita no lugar.
+    pub fn rasters(&self) -> u64 {
+        self.rasters
     }
 
     pub fn has_slot(&self, id: &str) -> bool {
@@ -654,7 +685,8 @@ impl TextSystem {
                 view,
                 cap: (cap_w, cap_h),
             });
-            slot.tex_gen += 1;
+            self.last_tex_gen += 1;
+            slot.tex_gen = self.last_tex_gen;
         }
 
         let cap = slot.texture.as_ref().map_or((need_w, need_h), |t| t.cap);
@@ -700,6 +732,7 @@ impl TextSystem {
                 continue;
             };
             any = true;
+            self.rasters += 1;
 
             // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon.
             if slot.stretch > 1.004 {
@@ -1050,7 +1083,7 @@ fn shape_layout(
                 line.set_align(Some(align));
             }
             buffer.shape_until_scroll(fs, false);
-            let (w, mut h, lines) = measure(&buffer);
+            let (w, mut h, lines) = measure(buffer);
             if lines == 0 {
                 h = line_height;
             }
@@ -1068,7 +1101,7 @@ fn shape_layout(
             buffer.set_text(fs, spec.text, attrs, Shaping::Advanced);
             buffer.shape_until_scroll(fs, false);
 
-            let (w, mut h, lines) = measure(&buffer);
+            let (w, mut h, lines) = measure(buffer);
             if lines == 0 {
                 h = line_height;
             }
@@ -1163,6 +1196,9 @@ fn face_matches_family(face: &fontdb::FaceInfo, target_norm: &str) -> bool {
     false
 }
 
+/// Família, peso, largura e estilo com que o `cosmic-text` acha a face escolhida.
+type FaceMatch = (Option<String>, Weight, fontdb::Stretch, fontdb::Style);
+
 /// Ajusta `(family, weight, stretch, style)` para a face real mais próxima presente na família alvo.
 ///
 /// O `cosmic-text 0.12` rejeita famílias quando `face.stretch != attrs.stretch` (ex.: `Impact` tem
@@ -1174,7 +1210,7 @@ fn match_face_attrs(
     db: &fontdb::Database,
     family: Option<&str>,
     requested_weight: u16,
-) -> (Option<String>, Weight, fontdb::Stretch, fontdb::Style) {
+) -> FaceMatch {
     let clamped = requested_weight.clamp(1, 1000);
     let sans = Family::SansSerif;
     let target = match family {
@@ -1182,7 +1218,7 @@ fn match_face_attrs(
         None => db.family_name(&sans),
     };
     let target_norm = normalize(target);
-    let mut best: Option<((u8, u8, u16, u8, u16), Option<String>, Weight, fontdb::Stretch, fontdb::Style)> = None;
+    let mut best: Option<(_, FaceMatch)> = None;
     for face in db.faces() {
         let exact = face.families.iter().any(|(n, _)| n == target || normalize(n) == target_norm);
         if !exact && !face_matches_family(face, &target_norm) {
@@ -1202,18 +1238,18 @@ fn match_face_attrs(
             face.weight.0
         };
         let score = (style_pen, stretch_pen, weight_diff, name_pen, weight_tie);
-        if best.as_ref().map_or(true, |(b, _, _, _, _)| score < *b) {
+        if best.as_ref().is_none_or(|(b, _)| score < *b) {
             let face_family = face
                 .families
                 .iter()
                 .find(|(n, _)| n == target)
                 .or_else(|| face.families.first())
                 .map(|(n, _)| n.clone());
-            best = Some((score, face_family, face.weight, face.stretch, face.style));
+            best = Some((score, (face_family, face.weight, face.stretch, face.style)));
         }
     }
     match best {
-        Some((_, fam, w, st, sy)) => (fam, w, st, sy),
+        Some((_, found)) => found,
         None => (
             family.map(str::to_owned),
             Weight(clamped),
@@ -1310,6 +1346,7 @@ mod tests {
         Some(fs)
     }
 
+    #[cfg(windows)]
     fn spec<'a>(text: &'a str, font_id: &'a str, size_px: f32, max_width_px: f32) -> TextSpec<'a> {
         TextSpec {
             text,

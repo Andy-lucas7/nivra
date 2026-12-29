@@ -41,5 +41,6 @@ pub mod system_fonts;
 pub mod text;
 
 pub use geom::Rect;
+pub use images::Need;
 pub use painter::{Font, GlassLook, Painter, TextTextures, Tools};
 pub use renderer::Renderer;

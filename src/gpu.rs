@@ -92,6 +92,9 @@ impl NativeHandles {
 
 // ───────────────────────── GpuContext ─────────────────────────
 
+/// O alvo é o Windows (DX12). Fora dele, Vulkan: serve para os testes de imagem rodarem no Linux.
+const BACKENDS: wgpu::Backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+
 pub struct GpuContext {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -134,7 +137,7 @@ impl GpuContext {
 
     fn create_instance() -> wgpu::Instance {
         wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
+            backends: BACKENDS,
             flags: wgpu::InstanceFlags::empty().with_env(),
             ..Default::default()
         })

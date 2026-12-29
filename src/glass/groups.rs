@@ -186,7 +186,7 @@ pub(super) struct GlassGlobals {
 pub(super) struct GroupKey {
     pub(super) tex_raw: u32,
     pub(super) tex_version: u64,
-    /// `(epoch << 8) | (slot + 1)`; 0 = sem blur.
+    /// Identidade da textura do blur; 0 = sem blur.
     pub(super) blur: u64,
     /// uid do mapa de glifo; 0 = nenhum.
     pub(super) glyph: u64,
@@ -206,6 +206,9 @@ pub struct GlassLayer {
     pub(super) gpu: Vec<GlassInstance>,
     /// Cópia das instâncias do último `flush`: base sem deriva para deltas de parallax/molas.
     pub(super) base_gpu: Vec<GlassInstance>,
+    /// `transform_range` mexeu nas instâncias: a GPU pode não ter mais a cópia de `base_gpu`.
+    pub(super) moved: bool,
+    pub(super) last_viewport: (u32, u32),
 }
 
 impl GlassLayer {
@@ -225,6 +228,7 @@ impl GlassLayer {
 
     /// Aplica `p' = lin·p + t` às instâncias de vidro no intervalo de marcadores (sem rebuild).
     pub fn transform_range(&mut self, range: std::ops::Range<usize>, lin: [f32; 4], t: [f32; 2]) {
+        self.moved = true;
         let end = range.end.min(self.gpu.len());
         let start = range.start.min(end);
         for inst in &mut self.gpu[start..end] {
@@ -280,6 +284,11 @@ impl GlassLayer {
         self.draws.get(i).map(|d| (d.center, d.half, d.basis))
     }
 
+    /// Textura de fundo do vidro `i`.
+    pub fn backdrop_of(&self, i: usize) -> Option<TextureId> {
+        self.draws.get(i).map(|d| d.backdrop.texture)
+    }
+
     /// Troca o backdrop do vidro `i` (antes de `GlassRenderer::flush`).
     pub fn set_backdrop(&mut self, i: usize, b: GlassBackdrop) {
         if let Some(d) = self.draws.get_mut(i) {
@@ -289,6 +298,34 @@ impl GlassLayer {
 
     pub fn is_empty(&self) -> bool {
         self.draws.is_empty()
+    }
+
+    /// Tudo o que decide a cara do vidro `i`, para saber se ele mudou de um quadro para o outro.
+    /// `version` = versão da textura de fundo.
+    pub fn look(&self, i: usize, version: u64) -> Option<LookKey> {
+        let d = self.draws.get(i)?;
+        let b = &d.backdrop;
+        Some(LookKey {
+            inst: GlassInstance::from_draw(d),
+            blur: (d.params.blur_px * b.src_per_screen_px).to_bits(),
+            backdrop: (b.texture, version, b.content_hash, b.size),
+            glyph: d.glyph.as_ref().map(|g| (Arc::clone(&g.key), g.token, g.bevel_px.to_bits())),
+        })
+    }
+}
+
+/// Ver [`GlassLayer::look`].
+#[derive(Clone, Debug)]
+pub struct LookKey {
+    inst: GlassInstance,
+    blur: u32,
+    backdrop: (TextureId, u64, u64, (u32, u32)),
+    glyph: Option<(Arc<str>, u64, u32)>,
+}
+
+impl PartialEq for LookKey {
+    fn eq(&self, o: &Self) -> bool {
+        bytemuck::bytes_of(&self.inst) == bytemuck::bytes_of(&o.inst) && self.blur == o.blur && self.backdrop == o.backdrop && self.glyph == o.glyph
     }
 }
 
