@@ -53,6 +53,7 @@ const KIND_MASK: u32 = 2u;
 const KIND_SHADOW: u32 = 3u;
 const KIND_OPAQUE: u32 = 4u;
 const TAU: f32 = 6.28318530718;
+const MIP_SHARPEN: f32 = 0.75;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -66,8 +67,11 @@ fn vs_main(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let inst = insts[ii];
     let corner = vec2<f32>(f32(vi & 1u), f32(vi >> 1u)) * 2.0 - 1.0;
     let hs = inst.center_half.zw;
-    let local = corner * (hs + vec2<f32>(inst.shape.z));
     let basis = mat2x2<f32>(inst.basis.xy, inst.basis.zw);
+    // Num eixo comprimido 1 px de tela vale mais unidades locais: a margem cresce junto, senão a
+    // metade de fora do antialias é cortada e a borda serrilha.
+    let squeeze = clamp(vec2<f32>(length(basis[0]), length(basis[1])), vec2<f32>(0.2), vec2<f32>(1.0));
+    let local = corner * (hs + vec2<f32>(inst.shape.z) / squeeze);
     // Perspectiva: `mode.z` = kv (2×f16), `mode.w` = off (2×f16). O ponto local p = off + local
     // (off = deslocamento deste quad até o pivô do card, na base do quad) fica a uma
     // profundidade relativa w = 1 + kv·p e é projetado em torno do pivô. Saindo com w no clip,
@@ -116,11 +120,14 @@ fn gradient_t(inst: Inst, local: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let local_dx = dpdx(in.local);
+    let local_dy = dpdy(in.local);
     let inst = insts[in.idx];
     let hs = inst.center_half.zw;
     let radius = clamp(inst.shape.x, 0.0, min(hs.x, hs.y));
-    let aa = max(inst.extra.z, 1e-5);
     let d = sd_round_box(in.local, hs, radius);
+    // AA de 1 px de tela: num plano inclinado 1 px vale várias unidades locais, e a borda serrilha.
+    let aa = max(max(inst.extra.z, 1e-5), length(vec2<f32>(dpdx(d), dpdy(d))));
     let kind = inst.mode.x;
 
     var out = vec4<f32>(0.0);
@@ -137,16 +144,13 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             fill = mix(inst.color, inst.color2, clamp(gradient_t(inst, in.local), 0.0, 1.0));
         }
 
-        // `textureSampleLevel` é permitido em fluxo não uniforme (o tipo é por instância).
+        // O tipo é por instância (fluxo não uniforme): as derivadas saem de `local` no começo e
+        // vão explícitas. Elas já trazem a perspectiva, então a filtragem anisotrópica mantém
+        // nítida a imagem vista de lado; o fator < 1 compensa o borrão do trilinear.
         let uvn = in.local / (2.0 * max(hs, vec2<f32>(1e-4))) + vec2<f32>(0.5);
         let uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, uvn);
-        // Mip por cálculo (não dá para derivar em fluxo não uniforme): texels por px de tela.
-        let dim = vec2<f32>(textureDimensions(tex, 0));
-        let span = abs(inst.uv_rect.zw - inst.uv_rect.xy) * dim;
-        let scr = vec2<f32>(length(inst.basis.xy), length(inst.basis.zw)) * 2.0 * max(hs, vec2<f32>(1e-4));
-        let ratio = span / max(scr, vec2<f32>(1e-3));
-        let lod = clamp(log2(max(max(ratio.x, ratio.y), 1.0)), 0.0, 12.0);
-        let t = textureSampleLevel(tex, samp, uv, lod);
+        let to_uv = (inst.uv_rect.zw - inst.uv_rect.xy) / (2.0 * max(hs, vec2<f32>(1e-4))) * MIP_SHARPEN;
+        let t = textureSampleGrad(tex, samp, uv, local_dx * to_uv, local_dy * to_uv);
 
         var rgba: vec4<f32>;
         if (kind == KIND_TEXTURE) {

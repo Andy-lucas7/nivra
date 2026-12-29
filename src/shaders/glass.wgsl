@@ -134,36 +134,40 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             discard;
         }
 
-        let depth = max(0.0, -d);
-        let bevel = clamp(bevel_px, 3.0, min(half_size.x, half_size.y) * 0.92);
+        // Placa lisa (sem lente, dispersão, reflexo nem borda): nada abaixo usa o bisel, e ele
+        // custaria mais 4 SDFs, pow, sin e exp por pixel, em fundos de tela inteira.
+        if (refraction_px > 0.0 || chroma_px > 0.05 || specular > 0.005 || border_opacity > 0.005) {
+            let depth = max(0.0, -d);
+            let bevel = clamp(bevel_px, 3.0, min(half_size.x, half_size.y) * 0.92);
 
-        // Gradiente analítico do SDF (normal externa em espaço top-down).
-        let eps = 0.85;
-        let gx = sd_rounded_box(local_px + vec2<f32>(eps, 0.0), half_size, r)
-            - sd_rounded_box(local_px - vec2<f32>(eps, 0.0), half_size, r);
-        let gy = sd_rounded_box(local_px + vec2<f32>(0.0, eps), half_size, r)
-            - sd_rounded_box(local_px - vec2<f32>(0.0, eps), half_size, r);
-        let grad = vec2<f32>(gx, gy);
-        let glen = length(grad);
-        var out_n = vec2<f32>(0.0);
-        if (glen > 0.0001) {
-            out_n = grad / glen;
+            // Gradiente analítico do SDF (normal externa em espaço top-down).
+            let eps = 0.85;
+            let gx = sd_rounded_box(local_px + vec2<f32>(eps, 0.0), half_size, r)
+                - sd_rounded_box(local_px - vec2<f32>(eps, 0.0), half_size, r);
+            let gy = sd_rounded_box(local_px + vec2<f32>(0.0, eps), half_size, r)
+                - sd_rounded_box(local_px - vec2<f32>(0.0, eps), half_size, r);
+            let grad = vec2<f32>(gx, gy);
+            let glen = length(grad);
+            var out_n = vec2<f32>(0.0);
+            if (glen > 0.0001) {
+                out_n = grad / glen;
+            }
+
+            // Bisel convexo curvo + leve domo esférico no centro.
+            let dome_n = local_px / max(half_size, vec2<f32>(1.0));
+            if (depth < bevel) {
+                let t = 1.0 - depth / bevel; // 1 na borda, 0 no fim do bisel
+                let bevel_curve = pow(t, 1.25) * sin(t * 1.5707963);
+                normal = out_n * bevel_curve + dome_n * 0.14;
+                lens_mag = bevel_curve;
+            } else {
+                normal = dome_n * 0.14;
+                lens_mag = 0.0;
+            }
+
+            edge_strength = exp(-depth / max(2.0, bevel * 0.34));
+            border_mask = 1.0 - smoothstep(0.0, 1.5, depth);
         }
-
-        // Bisel convexo curvo + leve domo esférico no centro.
-        let dome_n = local_px / max(half_size, vec2<f32>(1.0));
-        if (depth < bevel) {
-            let t = 1.0 - depth / bevel; // 1 na borda, 0 no fim do bisel
-            let bevel_curve = pow(t, 1.25) * sin(t * 1.5707963);
-            normal = out_n * bevel_curve + dome_n * 0.14;
-            lens_mag = bevel_curve;
-        } else {
-            normal = dome_n * 0.14;
-            lens_mag = 0.0;
-        }
-
-        edge_strength = exp(-depth / max(2.0, bevel * 0.34));
-        border_mask = 1.0 - smoothstep(0.0, 1.5, depth);
     } else {
         // Mapa empacotado: R = nx, G = ny, B = inclinação da borda, A = alpha nítido.
         let guv = local_px / max(layer_size, vec2<f32>(1.0)) + vec2<f32>(0.5);

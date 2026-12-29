@@ -276,6 +276,9 @@ impl GpuContext {
 
 // ───────────────────────── WindowSurface ─────────────────────────
 
+/// Quadros que a swapchain da janela aceita em voo.
+const SWAPCHAIN_FRAME_LATENCY: u32 = 2;
+
 /// Resultado de tentar apresentar um frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameStatus {
@@ -341,8 +344,11 @@ impl WindowSurface {
             width: width.max(1),
             height: height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            // Double-buffer (2 backbuffers em vez de 3): economiza 1 framebuffer inteiro por monitor.
-            desired_maximum_frame_latency: 1,
+            // 2 quadros em voo (3 backbuffers): a CPU monta um enquanto a GPU desenha o outro. Com 1,
+            // montar + desenhar precisava caber num vsync, e uma GPU integrada em clock baixo ficava
+            // presa em metade da taxa (30 fps em 60 Hz) sem nunca subir o clock. Custa 1 framebuffer
+            // a mais e, só com a GPU no limite, até 1 quadro a mais de latência.
+            desired_maximum_frame_latency: SWAPCHAIN_FRAME_LATENCY,
             alpha_mode,
             view_formats: Vec::new(),
         };
