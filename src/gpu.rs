@@ -236,6 +236,7 @@ impl GpuContext {
                 view_formats: Vec::new(),
             },
             stale: true,
+            pending: None,
         }
     }
 
@@ -313,6 +314,8 @@ pub struct WindowSurface {
     config: wgpu::SurfaceConfiguration,
     /// Reconfigurar antes do próximo frame (resize, Outdated, suboptimal).
     stale: bool,
+    /// Quadro já adquirido por [`WindowSurface::wait_frame`], à espera do desenho.
+    pending: Option<wgpu::SurfaceTexture>,
 }
 
 impl WindowSurface {
@@ -359,6 +362,7 @@ impl WindowSurface {
             backend: SurfaceBackend::Wgpu { surface, handles },
             config,
             stale: false,
+            pending: None,
         };
         if !this.reconfigure(gpu) {
             return Err(GpuError::Surface("falha ao configurar a swapchain".into()));
@@ -368,6 +372,11 @@ impl WindowSurface {
 
     /// Aplica `config`. `false` se o driver/janela rejeitou (erro capturado).
     fn reconfigure(&mut self, gpu: &GpuContext) -> bool {
+        // A swapchain não pode ser reconfigurada com um quadro dela vivo. Ele é apresentado, e não
+        // descartado: no DX12 o descarte não devolve a vaga da fila, e a espera seguinte travaria.
+        if let Some(frame) = self.pending.take() {
+            frame.present();
+        }
         let (w, h) = (self.config.width, self.config.height);
         match &mut self.backend {
             SurfaceBackend::Wgpu { surface, .. } => {
@@ -423,6 +432,7 @@ impl WindowSurface {
         let SurfaceBackend::Wgpu { surface, handles } = &mut self.backend else {
             return self.reconfigure(gpu);
         };
+        self.pending = None;
         match gpu.raw_surface(handles) {
             Ok(fresh) => {
                 *surface = fresh; // a antiga é solta aqui
@@ -454,6 +464,19 @@ impl WindowSurface {
             self.config.width = width;
             self.config.height = height;
             self.stale = true;
+        }
+    }
+
+    /// Bloqueia até a swapchain liberar o próximo quadro (logo depois do vsync) e o guarda para o
+    /// desenho. Chame antes de ler o relógio e a entrada: o que for montado em seguida corresponde ao
+    /// instante em que vai aparecer, em vez de envelhecer numa espera depois de pronto. Falhas ficam
+    /// para [`WindowSurface::render_with`], que as trata.
+    pub fn wait_frame(&mut self, gpu: &GpuContext) {
+        if gpu.is_device_lost() || self.pending.is_some() || (self.stale && !self.reconfigure(gpu)) {
+            return;
+        }
+        if let SurfaceBackend::Wgpu { surface, .. } = &mut self.backend {
+            self.pending = surface.get_current_texture().ok();
         }
     }
 
@@ -490,7 +513,7 @@ impl WindowSurface {
             return FrameStatus::Unavailable;
         };
 
-        let frame = match surface.get_current_texture() {
+        let frame = match self.pending.take().map_or_else(|| surface.get_current_texture(), Ok) {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated) => {
                 return if self.reconfigure(gpu) {

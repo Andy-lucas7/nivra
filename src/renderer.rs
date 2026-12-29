@@ -283,6 +283,11 @@ impl Renderer {
         cache.rasters = rasters;
     }
 
+    /// Espera a vez do próximo quadro de `surface`. Ver [`WindowSurface::wait_frame`].
+    pub fn wait_frame(&self, surface: &mut WindowSurface) {
+        surface.wait_frame(&self.gpu);
+    }
+
     /// Desenha o quadro fechado em `surface` e apresenta.
     pub fn present(&mut self, surface: &mut WindowSurface, clear: [f32; 4]) -> FrameStatus {
         self.frame_token = self.frame_token.wrapping_add(1);
