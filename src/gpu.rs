@@ -101,6 +101,7 @@ pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
+    discrete: bool,
     device_lost: Arc<AtomicBool>,
     /// Erro de validação/driver capturado pelo handler (em vez do panic padrão do wgpu).
     uncaptured_error: Arc<AtomicBool>,
@@ -144,7 +145,9 @@ impl GpuContext {
     }
 
     fn with_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, GpuError> {
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
+        let adapter_name = info.name;
 
         // BC7 (texturas KTX2/UASTC transcodificadas) só se o adapter suportar; o resto é core.
         let required_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
@@ -180,6 +183,7 @@ impl GpuContext {
             device,
             queue,
             adapter_name,
+            discrete,
             device_lost,
             uncaptured_error,
         })
@@ -248,6 +252,11 @@ impl GpuContext {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    /// Placa dedicada, com memória própria.
+    pub fn is_discrete(&self) -> bool {
+        self.discrete
     }
 
     pub fn device(&self) -> &wgpu::Device {
