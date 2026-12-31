@@ -331,7 +331,7 @@ pub struct WindowSurface {
 /// perdido (driver reiniciado) sempre falha. Ele não devolve o erro, e olhar a flag antes não basta: a
 /// perda pode aparecer dentro do próprio `Present`. O panic sai depois de soltos os locks do wgpu, então
 /// contê-lo aqui não deixa estado pela metade. `None`: o device se foi.
-fn survives<T>(step: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn survives<T>(step: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).ok()
 }
 
