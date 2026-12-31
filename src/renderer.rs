@@ -103,10 +103,7 @@ impl Renderer {
         let (device, queue) = (gpu.device(), gpu.queue());
         let compositor = Compositor2D::new(device, queue, format);
         let glass = GlassRenderer::new(device, format);
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut text = TextSystem::new(device, queue);
-        #[cfg(windows)]
-        text.set_font_resolver(Box::new(crate::system_fonts::resolve_font_files));
+        let text = TextSystem::new(device, queue);
         Self {
             text,
             text_tex: TextTextures::default(),

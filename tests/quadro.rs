@@ -306,3 +306,24 @@ fn fundo_reduzido_igual_ao_inteiro() {
     assert!(small * 3 < *big, "a redução não poupou memória");
     assert!(*worst <= 10 && mean < 0.3, "a redução mudou o fundo");
 }
+
+/// Pixels trocados no lugar aparecem no quadro seguinte, mesmo com a cena guardada.
+#[test]
+fn textura_trocada_no_lugar_aparece() {
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let pixels = |v: u8| [v, v, v, 255].repeat(16);
+    let (device, queue) = (r.gpu.device().clone(), r.gpu.queue().clone());
+    let id = r.compositor.create_texture_rgba(&device, &queue, 4, 4, &pixels(40)).unwrap();
+    let mut middle = |r: &mut Renderer| {
+        r.begin(SIZE);
+        r.back(1.0).texture(1, id, nivra::Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32), [0.0, 0.0, 1.0, 1.0], 0.0, [1.0; 4]);
+        r.finish();
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        let px = out.lock().unwrap();
+        px[px.len() / 2 + SIZE.0 as usize * 2]
+    };
+    assert_eq!((middle(&mut r), middle(&mut r)), (40, 40));
+    assert!(r.compositor.update_texture_rgba(&queue, id, 4, 4, &pixels(200)));
+    assert_eq!(middle(&mut r), 200);
+    assert!(!r.compositor.update_texture_rgba(&queue, id, 2, 8, &pixels(9)));
+}

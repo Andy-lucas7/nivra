@@ -160,7 +160,7 @@ pub struct ImageCache {
 
 /// Envios à GPU por quadro e tempo máximo gasto neles: o resto fica para o quadro seguinte.
 const UPLOADS_PER_FRAME: u32 = 3;
-const UPLOAD_MS_PER_FRAME: f32 = 4.0;
+const UPLOAD_MS_PER_FRAME: f32 = 2.0;
 
 /// Imagem na fila, decodificando ou pronta esperando a vez de subir para a GPU.
 struct Pending {
@@ -410,7 +410,10 @@ impl ImageCache {
         self.uploads += 1;
         let baker = self.baker.get_or_insert_with(|| Baker::new(device));
         let recipe = self.recipes.get_mut(kind)?;
-        let Some((id, w, h)) = baker.bake(recipe.as_mut(), args, source.as_ref(), compositor, device, queue) else {
+        let t0 = std::time::Instant::now();
+        let baked = baker.bake(recipe.as_mut(), args, source.as_ref(), compositor, device, queue);
+        self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
+        let Some((id, w, h)) = baked else {
             self.failed.insert(key);
             return None;
         };

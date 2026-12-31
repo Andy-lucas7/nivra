@@ -220,19 +220,18 @@ struct TextSlot {
 
 // ───────────────────────── TextSystem ─────────────────────────
 
-pub struct TextSystem {
-    font_system: FontSystem,
-    swash: SwashCache,
-    atlas: TextAtlas,
-    viewport: Viewport,
-    renderer: TextRenderer,
+/// As fontes e o que já se sabe delas. Não depende da GPU: o app monta uma em outra thread com
+/// [`FontBook::warm`], enquanto o device é criado, e a entrega com [`TextSystem::set_fonts`]. A
+/// primeira vez de cada fonte custa milissegundos (ler o arquivo e percorrer os glifos dele).
+pub struct FontBook {
+    system: FontSystem,
     /// `font_id` → nome real da família no banco (`None` = usar a sans-serif genérica).
     families: HashMap<String, Option<String>>,
     /// `font_id` → família do arquivo de fonte do projeto (`TextContent::font_path`). Sobrevive a
     /// `fonts_changed` (é a origem, não um cache).
     aliases: HashMap<String, String>,
     /// Incrementa quando o banco de fontes muda: todo slot refaz o shaping.
-    font_generation: u64,
+    generation: u64,
     /// Resolução pontual de fontes do SO (injetada pela plataforma).
     resolver: Option<FontResolver>,
     /// Famílias normalizadas já consultadas no `resolver`.
@@ -241,6 +240,14 @@ pub struct TextSystem {
     loaded_files: HashSet<String>,
     /// Fallback sans-serif leve (`Segoe UI` / `Arial`) já inicializado.
     fallback_loaded: bool,
+}
+
+pub struct TextSystem {
+    fonts: FontBook,
+    swash: SwashCache,
+    atlas: TextAtlas,
+    viewport: Viewport,
+    renderer: TextRenderer,
     slots: HashMap<String, TextSlot>,
     stretcher: Option<Box<dyn GlyphStretcher>>,
     /// Última geração de textura entregue: nenhum slot repete a de outro, nem a de um já solto.
@@ -253,47 +260,51 @@ pub struct TextSystem {
     max_texture_dim: u32,
 }
 
-impl TextSystem {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let font_system =
-            FontSystem::new_with_locale_and_db(TEXT_ATLAS_LOCALE.to_string(), fontdb::Database::new());
-        let cache = Cache::new(device);
-        let viewport = Viewport::new(device, &cache);
-        // `Web`: valores já na codificação da tela, em textura linear (sem conversão de gama).
-        let mut atlas =
-            TextAtlas::with_color_mode(device, queue, &cache, TEXT_TEXTURE_FORMAT, ColorMode::Web);
-        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+impl Default for FontBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontBook {
+    /// Sem fonte nenhuma. No Windows, as famílias pedidas e não registradas saem das fontes instaladas.
+    pub fn new() -> Self {
         Self {
-            font_system,
-            swash: SwashCache::new(),
-            atlas,
-            viewport,
-            renderer,
+            system: FontSystem::new_with_locale_and_db(TEXT_ATLAS_LOCALE.to_string(), fontdb::Database::new()),
             families: HashMap::new(),
             aliases: HashMap::new(),
-            font_generation: 0,
+            generation: 0,
+            #[cfg(windows)]
+            resolver: Some(Box::new(crate::system_fonts::resolve_font_files)),
+            #[cfg(not(windows))]
             resolver: None,
             resolved_queries: HashSet::new(),
             loaded_files: HashSet::new(),
             fallback_loaded: false,
-            slots: HashMap::new(),
-            stretcher: None,
-            last_tex_gen: 0,
-            rasters: 0,
-            serial: 0,
-            sheet: None,
-            sheet_serial: 0,
-            max_texture_dim: device.limits().max_texture_dimension_2d,
         }
     }
 
-    /// Instala o rasterizador usado quando `TextSpec::stretch` passa de 1.
-    pub fn set_stretcher(&mut self, stretcher: Box<dyn GlyphStretcher>) {
-        self.stretcher = Some(stretcher);
-        self.fonts_changed();
+    /// Escreve `sample` uma vez em cada `(font_id, peso)` e joga fora: depois disso nenhum texto com
+    /// essas fontes e esses caracteres paga a leitura delas. Os que faltam na fonte (setas, por
+    /// exemplo) deixam pronta também a que os empresta. Chame depois de registrar tudo.
+    pub fn warm(&mut self, faces: &[(&str, u16)], sample: &str) {
+        for &(font_id, weight) in faces {
+            let family = self.resolve_family(font_id);
+            let spec = TextSpec {
+                text: sample,
+                font_id: family.as_deref().unwrap_or(font_id),
+                size_px: 16.0,
+                weight,
+                line_spacing: 0.0,
+                letter_spacing_em: 0.0,
+                align: TextAlignment::Start,
+                max_width_px: 0.0,
+                stretch: 1.0,
+                stem_compensation: 1.0,
+            };
+            let _ = shape_unscaled(&mut self.system, &spec);
+        }
     }
-
-    // ── Fontes ──
 
     /// Instala o resolvedor pontual da plataforma (ex.: consulta ao Registro do Windows).
     pub fn set_font_resolver(&mut self, resolver: FontResolver) {
@@ -305,8 +316,8 @@ impl TextSystem {
 
     /// Carrega todas as fontes (`.ttf/.otf/.ttc`) de `dir`, recursivamente.
     pub fn register_font_dir(&mut self, dir: &Path) {
-        self.font_system.db_mut().load_fonts_dir(dir);
-        for face in self.font_system.db().faces() {
+        self.system.db_mut().load_fonts_dir(dir);
+        for face in self.system.db().faces() {
             if let fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) = &face.source {
                 self.loaded_files.insert(p.to_string_lossy().to_ascii_lowercase());
             }
@@ -319,7 +330,7 @@ impl TextSystem {
         if self.loaded_files.contains(&key) {
             return false;
         }
-        if self.font_system.db_mut().load_font_file(path).is_ok() {
+        if self.system.db_mut().load_font_file(path).is_ok() {
             self.loaded_files.insert(key);
             true
         } else {
@@ -342,13 +353,13 @@ impl TextSystem {
 
     /// Carrega uma fonte de memória (ex.: extraída de um `.prism`).
     pub fn register_font_data(&mut self, data: Vec<u8>) {
-        self.font_system.db_mut().load_font_data(data);
+        self.system.db_mut().load_font_data(data);
         self.fonts_changed();
     }
 
     /// Usa uma fonte embutida no executável (`include_bytes!`) sem copiá-la para a RAM.
     pub fn register_font_static(&mut self, data: &'static [u8]) {
-        self.font_system.db_mut().load_font_source(fontdb::Source::Binary(std::sync::Arc::new(data)));
+        self.system.db_mut().load_font_source(fontdb::Source::Binary(std::sync::Arc::new(data)));
         self.fonts_changed();
     }
 
@@ -372,7 +383,7 @@ impl TextSystem {
 
     fn family_of_file(&self, path: &Path) -> Option<String> {
         let wanted = path.to_string_lossy();
-        self.font_system.db().faces().find_map(|face| {
+        self.system.db().faces().find_map(|face| {
             let src = match &face.source {
                 fontdb::Source::File(p) => p.as_path(),
                 fontdb::Source::SharedFile(p, _) => p.as_path(),
@@ -388,7 +399,7 @@ impl TextSystem {
 
     fn fonts_changed(&mut self) {
         self.families.clear();
-        self.font_generation += 1;
+        self.generation += 1;
     }
 
     /// Garante 1 família sans-serif leve (ex.: `Segoe UI` sem Emoji/Symbol) como fallback para
@@ -400,9 +411,9 @@ impl TextSystem {
         self.fallback_loaded = true;
         if let Some(existing) = SANS_FALLBACKS
             .iter()
-            .find_map(|name| find_family(self.font_system.db(), name))
+            .find_map(|name| find_family(self.system.db(), name))
         {
-            self.font_system.db_mut().set_sans_serif_family(existing.as_str());
+            self.system.db_mut().set_sans_serif_family(existing.as_str());
             return;
         }
         let mut paths = Vec::new();
@@ -423,9 +434,9 @@ impl TextSystem {
         }
         if let Some(sans) = SANS_FALLBACKS
             .iter()
-            .find_map(|name| find_family(self.font_system.db(), name))
+            .find_map(|name| find_family(self.system.db(), name))
         {
-            self.font_system.db_mut().set_sans_serif_family(sans.as_str());
+            self.system.db_mut().set_sans_serif_family(sans.as_str());
         }
         if loaded_any {
             self.fonts_changed();
@@ -440,19 +451,19 @@ impl TextSystem {
             return hit.clone();
         }
         if let Some(alias) = self.aliases.get(font_id) {
-            if let Some(found) = find_family(self.font_system.db(), alias) {
+            if let Some(found) = find_family(self.system.db(), alias) {
                 self.families.insert(font_id.to_owned(), Some(found.clone()));
                 return Some(found);
             }
         }
         let primary = primary_font_name(font_id);
         if let Some(alias) = self.aliases.get(primary) {
-            if let Some(found) = find_family(self.font_system.db(), alias) {
+            if let Some(found) = find_family(self.system.db(), alias) {
                 self.families.insert(font_id.to_owned(), Some(found.clone()));
                 return Some(found);
             }
         }
-        let mut found = find_family(self.font_system.db(), primary);
+        let mut found = find_family(self.system.db(), primary);
         if found.is_none() {
             let needle = normalize(primary);
             if !needle.is_empty() && self.resolved_queries.insert(needle) {
@@ -470,7 +481,7 @@ impl TextSystem {
                 if loaded_any {
                     self.fonts_changed();
                 }
-                found = find_family(self.font_system.db(), primary)
+                found = find_family(self.system.db(), primary)
                     .or_else(|| paths.iter().find_map(|p| self.family_of_file(p)));
                 // Persiste o alias (sobrevive a `fonts_changed()` quando outra camada carregar outra fonte).
                 if let Some(ref resolved_name) = found {
@@ -483,6 +494,76 @@ impl TextSystem {
         }
         self.families.insert(font_id.to_owned(), found.clone());
         found
+    }
+}
+
+impl TextSystem {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let cache = Cache::new(device);
+        let viewport = Viewport::new(device, &cache);
+        // `Web`: valores já na codificação da tela, em textura linear (sem conversão de gama).
+        let mut atlas =
+            TextAtlas::with_color_mode(device, queue, &cache, TEXT_TEXTURE_FORMAT, ColorMode::Web);
+        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        Self {
+            fonts: FontBook::new(),
+            swash: SwashCache::new(),
+            atlas,
+            viewport,
+            renderer,
+            slots: HashMap::new(),
+            stretcher: None,
+            last_tex_gen: 0,
+            rasters: 0,
+            serial: 0,
+            sheet: None,
+            sheet_serial: 0,
+            max_texture_dim: device.limits().max_texture_dimension_2d,
+        }
+    }
+
+    /// Instala o rasterizador usado quando `TextSpec::stretch` passa de 1.
+    pub fn set_stretcher(&mut self, stretcher: Box<dyn GlyphStretcher>) {
+        self.stretcher = Some(stretcher);
+        self.fonts.fonts_changed();
+    }
+
+    // ── Fontes ──
+
+    /// Troca todas as fontes pelas de `fonts`. Os textos já montados são refeitos.
+    pub fn set_fonts(&mut self, mut fonts: FontBook) {
+        fonts.generation = self.fonts.generation + 1;
+        self.fonts = fonts;
+    }
+
+    /// Ver [`FontBook::set_font_resolver`].
+    pub fn set_font_resolver(&mut self, resolver: FontResolver) {
+        self.fonts.set_font_resolver(resolver);
+    }
+
+    /// Ver [`FontBook::register_font_dir`].
+    pub fn register_font_dir(&mut self, dir: &Path) {
+        self.fonts.register_font_dir(dir);
+    }
+
+    /// Ver [`FontBook::register_font_file`].
+    pub fn register_font_file(&mut self, path: &Path) -> bool {
+        self.fonts.register_font_file(path)
+    }
+
+    /// Ver [`FontBook::register_font_data`].
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        self.fonts.register_font_data(data);
+    }
+
+    /// Ver [`FontBook::register_font_static`].
+    pub fn register_font_static(&mut self, data: &'static [u8]) {
+        self.fonts.register_font_static(data);
+    }
+
+    /// Ver [`FontBook::register_font_alias`].
+    pub fn register_font_alias(&mut self, font_id: &str, path: &Path) -> bool {
+        self.fonts.register_font_alias(font_id, path)
     }
 
     // ── Layout / raster ──
@@ -546,7 +627,7 @@ impl TextSystem {
         let serial = self.serial;
 
         if !self.slots.contains_key(id) {
-            let buffer = Buffer::new(&mut self.font_system, Metrics::new(16.0, 20.0));
+            let buffer = Buffer::new(&mut self.fonts.system, Metrics::new(16.0, 20.0));
             self.slots.insert(
                 id.to_owned(),
                 TextSlot {
@@ -570,20 +651,20 @@ impl TextSystem {
 
         if let Some(slot) = self.slots.get_mut(id) {
             slot.used_serial = serial;
-            if slot.valid && slot.font_gen == self.font_generation && slot.key.matches(spec) {
+            if slot.valid && slot.font_gen == self.fonts.generation && slot.key.matches(spec) {
                 return slot.layout;
             }
         }
 
         // Pode carregar fontes do sistema (e mudar `font_generation`) antes do shaping.
-        let family = self.resolve_family(spec.font_id);
-        let font_gen = self.font_generation;
+        let family = self.fonts.resolve_family(spec.font_id);
+        let font_gen = self.fonts.generation;
         let max_dim = self.max_texture_dim;
 
         let Some(slot) = self.slots.get_mut(id) else {
             return TextLayout::EMPTY;
         };
-        let fs = &mut self.font_system;
+        let fs = &mut self.fonts.system;
 
         let size = if spec.size_px.is_finite() {
             spec.size_px.clamp(MIN_FONT_PX, MAX_FONT_PX)
@@ -742,7 +823,7 @@ impl TextSystem {
             self.rasters += 1;
             // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon.
             if slot.stretch > 1.004 {
-                if let Some(raster) = stretch_slot(self.stretcher.as_deref_mut(), &mut self.font_system, slot, tex.cap) {
+                if let Some(raster) = stretch_slot(self.stretcher.as_deref_mut(), &mut self.fonts.system, slot, tex.cap) {
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: &tex.texture,
@@ -771,7 +852,7 @@ impl TextSystem {
         let mut pen = Pen {
             device,
             queue,
-            fonts: &mut self.font_system,
+            fonts: &mut self.fonts.system,
             swash: &mut self.swash,
             atlas: &mut self.atlas,
             viewport: &mut self.viewport,
@@ -1473,7 +1554,6 @@ mod tests {
         Some(fs)
     }
 
-    #[cfg(windows)]
     fn spec<'a>(text: &'a str, font_id: &'a str, size_px: f32, max_width_px: f32) -> TextSpec<'a> {
         TextSpec {
             text,
@@ -1517,6 +1597,26 @@ mod tests {
         // Caixa pequena com fonte grande: domina a parte em em.
         assert!((wrap_tolerance(100.0, 200.0) - 16.0).abs() < 1e-3);
         assert!(wrap_tolerance(0.0, 0.0) >= 0.0);
+    }
+
+    /// Montada em outra thread, a fonte pedida fica pronta e o primeiro texto não lê mais nada.
+    #[test]
+    fn warm_book_crosses_threads_ready() {
+        let book = std::thread::spawn(|| {
+            let mut book = FontBook::new();
+            for p in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:\\Windows\\Fonts\\arial.ttf"] {
+                book.register_font_file(Path::new(p));
+            }
+            let name = book.system.db().faces().next().map(|f| f.families[0].0.clone())?;
+            book.warm(&[(&name, 400)], "Aç←");
+            Some((book, name))
+        });
+        let Some((mut book, name)) = book.join().unwrap() else { return };
+        let before = book.system.db().faces().count();
+        assert_eq!(book.resolve_family(&name), Some(name.clone()));
+        let (w, _, lines) = measure_unscaled(&mut book.system, &spec("Aç←", &name, 16.0, 0.0));
+        assert!(w > 0.0 && lines == 1);
+        assert_eq!(book.system.db().faces().count(), before);
     }
 
     #[test]

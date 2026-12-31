@@ -234,7 +234,7 @@ impl QuadInstance {
 struct TextureEntry {
     bind_group: Option<wgpu::BindGroup>,
     /// Textura própria (imagens). `None` para views emprestadas (slots de texto).
-    _owned: Option<wgpu::Texture>,
+    owned: Option<wgpu::Texture>,
     /// View da textura própria (o vidro óptico a usa como backdrop). `None` para views emprestadas:
     /// o dono (texto, vídeo) é quem entrega a view nesse caso.
     view: Option<wgpu::TextureView>,
@@ -393,7 +393,7 @@ impl Compositor2D {
         if id.is_none() {
             self.textures.push(TextureEntry {
                 bind_group: None,
-                _owned: None,
+                owned: None,
                 view: None,
                 version: 0,
                 alias: None,
@@ -432,7 +432,7 @@ impl Compositor2D {
         let version = self.bump_version();
         self.insert_entry(TextureEntry {
             bind_group: None,
-            _owned: None,
+            owned: None,
             view: None,
             version,
             alias: Some(target),
@@ -494,6 +494,26 @@ impl Compositor2D {
         premultiplied_rgba: &[u8],
     ) -> Option<TextureId> {
         self.create_texture_rgba_ext(device, queue, width, height, premultiplied_rgba, false)
+    }
+
+    /// Troca os pixels de `id` por outros do mesmo tamanho, sem criar textura: para uma imagem que
+    /// muda várias vezes por segundo (tela capturada). `false` = tamanho diferente, textura com mips
+    /// ou id sem textura própria; aí solte e crie outra.
+    pub fn update_texture_rgba(&mut self, queue: &wgpu::Queue, id: TextureId, width: u32, height: u32, premultiplied_rgba: &[u8]) -> bool {
+        let version = self.bump_version();
+        let Some(entry) = self.textures.get_mut(id.0 as usize).filter(|_| id != TextureId::WHITE) else { return false };
+        let Some(texture) = entry.owned.as_ref() else { return false };
+        if (texture.width(), texture.height(), texture.mip_level_count()) != (width, height, 1) || premultiplied_rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+            return false;
+        }
+        queue.write_texture(
+            texture.as_image_copy(),
+            premultiplied_rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            texture.size(),
+        );
+        entry.version = version;
+        true
     }
 
     /// Como `create_texture_rgba`, com cadeia de mips gerada na GPU (imagens estáticas: evita
@@ -584,7 +604,7 @@ impl Compositor2D {
         let version = self.bump_version();
         Some(self.insert_entry(TextureEntry {
             bind_group: Some(bind_group),
-            _owned: Some(texture),
+            owned: Some(texture),
             view: Some(view),
             version,
             alias: None,
@@ -626,7 +646,7 @@ impl Compositor2D {
             if id != TextureId::WHITE {
                 if let Some(slot) = self.textures.get_mut(id.0 as usize) {
                     slot.bind_group = Some(bind_group);
-                    slot._owned = None;
+                    slot.owned = None;
                     slot.view = None;
                     slot.version = version;
                     slot.alias = None;
@@ -636,7 +656,7 @@ impl Compositor2D {
         }
         self.insert_entry(TextureEntry {
             bind_group: Some(bind_group),
-            _owned: None,
+            owned: None,
             view: None,
             version,
             alias: None,
@@ -649,9 +669,9 @@ impl Compositor2D {
             return;
         }
         if let Some(slot) = self.textures.get_mut(id.0 as usize) {
-            if slot.bind_group.is_some() || slot._owned.is_some() || slot.alias.is_some() {
+            if slot.bind_group.is_some() || slot.owned.is_some() || slot.alias.is_some() {
                 slot.bind_group = None;
-                slot._owned = None;
+                slot.owned = None;
                 slot.view = None;
                 slot.version = 0;
                 slot.alias = None;
