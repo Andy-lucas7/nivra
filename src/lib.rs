@@ -39,6 +39,7 @@ pub mod stages;
 #[cfg(windows)]
 pub mod system_fonts;
 pub mod text;
+pub mod trace;
 
 pub use geom::Rect;
 pub use images::Need;

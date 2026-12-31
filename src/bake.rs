@@ -5,6 +5,7 @@
 //! ([`BakeRun::effect`]) e os entrega ao [`ImageCache`](crate::images::ImageCache) como uma
 //! [`Recipe`]: a imagem assada tem um caminho ([`baked_path`]) e é usada como qualquer arquivo.
 
+use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 
 use crate::compositor::{Compositor2D, TextureId};
@@ -51,7 +52,8 @@ pub struct SourceImage {
 }
 
 /// Receita de uma família de imagens assadas. Registre com `ImageCache::register_recipe`.
-pub trait Recipe {
+/// `draw` roda numa thread da fila de imagens.
+pub trait Recipe: Send {
     /// Compila os efeitos que `draw` vai usar ([`crate::Renderer::warm`]), para o primeiro desenho
     /// não esperar por eles no meio de um quadro.
     fn warm(&mut self, _run: &BakeRun<'_>) {}
@@ -82,6 +84,8 @@ pub struct BakeRun<'a> {
     baker: &'a Baker,
     device: &'a wgpu::Device,
     encoder: wgpu::CommandEncoder,
+    /// Texturas do caminho: soltas fora do quadro, depois que a GPU acabar.
+    used: Vec<wgpu::TextureView>,
 }
 
 impl BakeRun<'_> {
@@ -161,6 +165,7 @@ impl BakeRun<'_> {
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.used.push(view.clone());
         view
     }
 
@@ -168,6 +173,12 @@ impl BakeRun<'_> {
     pub fn copy(&mut self, src: &wgpu::TextureView, uv: [f32; 4], brightness: f32, size: (u32, u32)) -> wgpu::TextureView {
         let p = Params { a: uv, b: [brightness, 0.0, 0.0, 0.0], ..Params::default() };
         self.pass(&self.baker.copy, src, src, p, size)
+    }
+
+    fn finish(self, queue: &wgpu::Queue, view: wgpu::TextureView, size: (u32, u32)) -> Baked {
+        queue.submit([self.encoder.finish()]);
+        crate::images::release_after(queue, self.used);
+        Baked { view, size }
     }
 
     /// Desfoque gaussiano separável; `sigma` em px de `size`.
@@ -235,27 +246,21 @@ impl Baker {
     }
 
     fn run<'a>(&'a self, device: &'a wgpu::Device) -> BakeRun<'a> {
-        BakeRun { baker: self, device, encoder: device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_bake") }) }
+        BakeRun { baker: self, device, encoder: device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_bake") }), used: Vec::new() }
     }
 
-    fn finish(run: BakeRun<'_>, view: wgpu::TextureView, size: (u32, u32), compositor: &mut Compositor2D, queue: &wgpu::Queue) -> (TextureId, u32, u32) {
-        let device = run.device;
-        queue.submit(std::iter::once(run.encoder.finish()));
-        (compositor.bind_owned_view(device, None, view), size.0, size.1)
-    }
-
-    pub(crate) fn warm<'r>(&self, recipes: impl Iterator<Item = &'r mut Box<dyn Recipe>>, device: &wgpu::Device) {
+    pub(crate) fn warm<'r>(&self, recipes: impl Iterator<Item = &'r Arc<Mutex<Box<dyn Recipe>>>>, device: &wgpu::Device) {
         let run = self.run(device);
         for recipe in recipes {
-            recipe.warm(&run);
+            recipe.lock().unwrap_or_else(|e| e.into_inner()).warm(&run);
         }
     }
 
-    /// Desenha a receita e guarda o resultado no compositor.
-    pub(crate) fn bake(&self, recipe: &mut dyn Recipe, args: &str, source: Option<&SourceImage>, compositor: &mut Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<(TextureId, u32, u32)> {
+    /// Desenha a receita, em qualquer thread.
+    pub(crate) fn bake(&self, recipe: &mut dyn Recipe, args: &str, source: Option<&SourceImage>, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Baked> {
         let mut run = self.run(device);
         let (view, size) = recipe.draw(&mut run, args, source)?;
-        Some(Self::finish(run, view, size, compositor, queue))
+        Some(run.finish(queue, view, size))
     }
 
     /// Captura de tela reduzida, desfocada e escurecida.
@@ -266,7 +271,19 @@ impl Baker {
         let mut run = self.run(device);
         let small = run.copy(compositor.texture_view(src)?, [0.0, 0.0, 1.0, 1.0], look.brightness, size);
         let out = run.blur(&small, look.sigma, size);
-        Some(Self::finish(run, out, size, compositor, queue))
+        Some(run.finish(queue, out, size).adopt(compositor, device))
+    }
+}
+
+/// Uma imagem assada, já enviada.
+pub(crate) struct Baked {
+    view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
+impl Baked {
+    pub(crate) fn adopt(self, compositor: &mut Compositor2D, device: &wgpu::Device) -> (TextureId, u32, u32) {
+        (compositor.bind_owned_view(device, None, self.view), self.size.0, self.size.1)
     }
 }
 
