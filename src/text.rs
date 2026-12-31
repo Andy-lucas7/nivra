@@ -1558,10 +1558,12 @@ mod tests {
     #[test]
     fn sheet_matches_one_by_one() {
         let Ok(gpu) = crate::gpu::GpuContext::new_headless() else { return };
+        let fonts = [("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVu Sans"), (r"C:\Windows\Fonts\arialbd.ttf", "Arial")];
+        let Some((file, family)) = fonts.into_iter().find(|(f, _)| Path::new(f).is_file()) else { return };
         let (device, queue) = (gpu.device(), gpu.queue());
         let render = |together: bool| -> Vec<Vec<u8>> {
             let mut ts = TextSystem::new(device, queue);
-            ts.register_font_file(Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"));
+            ts.register_font_file(Path::new(file));
             // A segunda volta troca os textos nas mesmas texturas: não pode sobrar nada do anterior.
             for lap in 0..2 {
                 ts.begin_pass();
@@ -1569,7 +1571,7 @@ mod tests {
                     let text = format!("Ágil {} {}", i * 31, &"jogo novo da lista"[..if lap == 0 { 18 } else { i % 18 }]);
                     let spec = TextSpec {
                         text: &text,
-                        font_id: "DejaVu Sans",
+                        font_id: family,
                         size_px: 11.0 + (i % 13) as f32 * 3.5,
                         weight: 700,
                         line_spacing: 0.0,
