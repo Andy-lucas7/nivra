@@ -194,8 +194,7 @@ impl TextKey {
 }
 
 struct SlotTexture {
-    /// Mantém a textura viva (a view a referencia internamente, mas o dono é o slot).
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     cap: (u32, u32),
 }
@@ -248,6 +247,9 @@ pub struct TextSystem {
     last_tex_gen: u64,
     rasters: u64,
     serial: u64,
+    /// Folha em que os textos novos são desenhados juntos, e a última passada que a usou.
+    sheet: Option<wgpu::Texture>,
+    sheet_serial: u64,
     max_texture_dim: u32,
 }
 
@@ -279,6 +281,8 @@ impl TextSystem {
             last_tex_gen: 0,
             rasters: 0,
             serial: 0,
+            sheet: None,
+            sheet_serial: 0,
             max_texture_dim: device.limits().max_texture_dimension_2d,
         }
     }
@@ -500,6 +504,9 @@ impl TextSystem {
     /// Solta os slots sem uso nas últimas `passes` passadas e devolve as chaves deles.
     pub fn sweep_idle(&mut self, passes: u64) -> Vec<String> {
         let oldest = self.serial.saturating_sub(passes);
+        if self.sheet_serial < oldest {
+            self.sheet = None;
+        }
         let mut dead = Vec::new();
         self.slots.retain(|key, slot| {
             let keep = slot.used_serial >= oldest;
@@ -524,6 +531,7 @@ impl TextSystem {
     /// Descarta todos os slots (hibernação de VRAM / troca de cena).
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.sheet = None;
         if let Some(st) = self.stretcher.as_mut() {
             st.clear();
         }
@@ -676,12 +684,14 @@ impl TextSystem {
                 format: TEXT_TEXTURE_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
+                    | wgpu::TextureUsages::COPY_DST
+                    // Os testes leem a textura de volta.
+                    | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             slot.texture = Some(SlotTexture {
-                _texture: texture,
+                texture,
                 view,
                 cap: (cap_w, cap_h),
             });
@@ -718,28 +728,24 @@ impl TextSystem {
         self.slots.values().any(|s| s.needs_raster)
     }
 
-    /// Rasteriza os slots alterados. Um submit por slot: `prepare` regrava o vertex buffer e o
-    /// uniform de viewport compartilhados, e a ordem queue-write → submit garante que cada passe
-    /// veja os seus dados. Roda só quando o texto mudou (tipicamente 1× por minuto/segundo).
+    /// Rasteriza os slots alterados. Vários de uma vez são desenhados juntos numa folha e copiados
+    /// para as texturas deles: um `prepare`, um passe e um submit por folha, em vez de um por texto.
     pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut any = false;
+        let mut pending: Vec<&mut TextSlot> = Vec::new();
         for slot in self.slots.values_mut() {
-            if !slot.needs_raster {
+            if !std::mem::take(&mut slot.needs_raster) {
                 continue;
             }
-            slot.needs_raster = false;
             let Some(tex) = slot.texture.as_ref() else {
                 continue;
             };
-            any = true;
             self.rasters += 1;
-
             // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon.
             if slot.stretch > 1.004 {
                 if let Some(raster) = stretch_slot(self.stretcher.as_deref_mut(), &mut self.font_system, slot, tex.cap) {
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
-                            texture: &tex._texture,
+                            texture: &tex.texture,
                             mip_level: 0,
                             origin: wgpu::Origin3d::ZERO,
                             aspect: wgpu::TextureAspect::All,
@@ -756,105 +762,226 @@ impl TextSystem {
                 }
                 // Sem contornos (fonte bitmap/emoji): cai no raster comum abaixo.
             }
-
-            self.viewport.update(
-                queue,
-                Resolution {
-                    width: tex.cap.0,
-                    height: tex.cap.1,
-                },
-            );
-
-            let bounds = TextBounds {
-                left: 0,
-                top: 0,
-                right: i32::try_from(tex.cap.0).unwrap_or(i32::MAX),
-                bottom: i32::try_from(tex.cap.1).unwrap_or(i32::MAX),
-            };
-            let mut prepared = false;
-            for attempt in 0..2 {
-                let result = if slot.spaced_glyphs.is_empty() {
-                    let area = TextArea {
-                        buffer: &slot.buffer,
-                        left: slot.pad as f32,
-                        top: slot.pad as f32,
-                        scale: 1.0,
-                        bounds,
-                        default_color: Color::rgb(255, 255, 255),
-                        custom_glyphs: &[],
-                    };
-                    self.renderer.prepare(
-                        device,
-                        queue,
-                        &mut self.font_system,
-                        &mut self.atlas,
-                        &self.viewport,
-                        [area],
-                        &mut self.swash,
-                    )
-                } else {
-                    let areas: Vec<TextArea<'_>> = slot
-                        .spaced_glyphs
-                        .iter()
-                        .map(|(buf, gx, gy)| TextArea {
-                            buffer: buf,
-                            left: slot.pad as f32 + *gx,
-                            top: slot.pad as f32 + *gy,
-                            scale: 1.0,
-                            bounds,
-                            default_color: Color::rgb(255, 255, 255),
-                            custom_glyphs: &[],
-                        })
-                        .collect();
-                    self.renderer.prepare(
-                        device,
-                        queue,
-                        &mut self.font_system,
-                        &mut self.atlas,
-                        &self.viewport,
-                        areas,
-                        &mut self.swash,
-                    )
-                };
-                if result.is_ok() {
-                    prepared = true;
-                    break;
-                }
-                if attempt == 0 {
-                    self.atlas.trim(); // atlas cheio: libera glifos não usados e tenta de novo
-                }
-            }
-
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nivra_text_raster"),
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("nivra_text_raster_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &tex.view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                if prepared {
-                    // Erro de render (glifo removido do atlas): fica a textura transparente até a
-                    // próxima mudança de texto.
-                    let _ = self.renderer.render(&self.atlas, &self.viewport, &mut pass);
-                }
-            }
-            queue.submit(std::iter::once(encoder.finish()));
+            pending.push(slot);
         }
-        if any {
-            self.atlas.trim();
-            // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
-            self.swash = SwashCache::new();
+        if pending.is_empty() {
+            return;
+        }
+
+        let mut pen = Pen {
+            device,
+            queue,
+            fonts: &mut self.font_system,
+            swash: &mut self.swash,
+            atlas: &mut self.atlas,
+            viewport: &mut self.viewport,
+            renderer: &mut self.renderer,
+        };
+        let caps: Vec<(u32, u32)> = pending.iter().map(|s| s.texture.as_ref().map_or((0, 0), |t| t.cap)).collect();
+        for page in pack(&caps, SHEET_SIDE.min(self.max_texture_dim)) {
+            // Sozinho na folha (um relógio que virou, um texto enorme): direto na textura dele.
+            if let [(i, _)] = page.cells[..] {
+                pen.alone(pending[i]);
+                continue;
+            }
+            if self.sheet.as_ref().is_none_or(|t| t.width() < page.size.0 || t.height() < page.size.1) {
+                let old = self.sheet.as_ref().map_or((0, 0), |t| (t.width(), t.height()));
+                self.sheet = Some(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("nivra_text_sheet"),
+                    size: wgpu::Extent3d {
+                        width: page.size.0.max(old.0),
+                        height: page.size.1.max(old.1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TEXT_TEXTURE_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                }));
+            }
+            self.sheet_serial = self.serial;
+            let Some(sheet) = self.sheet.as_ref() else { continue };
+            if !pen.together(sheet, &page, &pending) {
+                // Os glifos da folha não couberam juntos no atlas: um texto por vez cabe.
+                for &(i, _) in &page.cells {
+                    pen.alone(pending[i]);
+                }
+            }
+        }
+        self.atlas.trim();
+        // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
+        self.swash = SwashCache::new();
+    }
+}
+
+// ───────────────────────── Raster ─────────────────────────
+
+/// Lado máximo da folha em que os textos novos são desenhados juntos.
+const SHEET_SIDE: u32 = 2048;
+
+/// Uma folha: tamanho usado e, por texto, o índice e o canto da célula.
+struct Page {
+    size: (u32, u32),
+    cells: Vec<(usize, (u32, u32))>,
+}
+
+/// Distribui células em prateleiras, das mais altas para as mais baixas. O que não cabe em `side`
+/// ganha uma folha só para si.
+fn pack(caps: &[(u32, u32)], side: u32) -> Vec<Page> {
+    let mut order: Vec<usize> = (0..caps.len()).collect();
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(caps[i].1), i));
+    let mut pages = Vec::new();
+    let mut cur = Page { size: (0, 0), cells: Vec::new() };
+    let (mut x, mut y, mut shelf) = (0, 0, 0);
+    for i in order {
+        let (w, h) = caps[i];
+        if w > side || h > side {
+            pages.push(Page { size: (w, h), cells: vec![(i, (0, 0))] });
+            continue;
+        }
+        if x + w > side {
+            (x, y, shelf) = (0, y + shelf, 0);
+        }
+        if y + h > side {
+            pages.push(std::mem::replace(&mut cur, Page { size: (0, 0), cells: Vec::new() }));
+            (x, y, shelf) = (0, 0, 0);
+        }
+        cur.cells.push((i, (x, y)));
+        cur.size = (cur.size.0.max(x + w), cur.size.1.max(y + h));
+        x += w;
+        shelf = shelf.max(h);
+    }
+    if !cur.cells.is_empty() {
+        pages.push(cur);
+    }
+    pages
+}
+
+/// O que o glyphon pede para desenhar. `prepare` regrava o vertex buffer e o uniform de viewport
+/// compartilhados: cada desenho precisa do seu submit antes do próximo.
+struct Pen<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    fonts: &'a mut FontSystem,
+    swash: &'a mut SwashCache,
+    atlas: &'a mut TextAtlas,
+    viewport: &'a mut Viewport,
+    renderer: &'a mut TextRenderer,
+}
+
+impl Pen<'_> {
+    fn prepare<'t>(&mut self, size: (u32, u32), areas: impl Fn() -> Vec<TextArea<'t>>) -> bool {
+        self.viewport.update(self.queue, Resolution { width: size.0, height: size.1 });
+        for attempt in 0..2 {
+            if self
+                .renderer
+                .prepare(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash)
+                .is_ok()
+            {
+                return true;
+            }
+            if attempt == 0 {
+                self.atlas.trim(); // atlas cheio: libera glifos não usados e tenta de novo
+            }
+        }
+        false
+    }
+
+    fn pass(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, draw: bool) -> bool {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nivra_text_raster_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        draw && self.renderer.render(self.atlas, self.viewport, &mut pass).is_ok()
+    }
+
+    /// Um texto, direto na textura dele.
+    fn alone(&mut self, slot: &TextSlot) {
+        let Some(tex) = slot.texture.as_ref() else { return };
+        let ready = self.prepare(tex.cap, || {
+            let mut areas = Vec::new();
+            slot.areas((0, 0), tex.cap, &mut areas);
+            areas
+        });
+        let mut encoder = self.encoder();
+        // Sem glifos (atlas cheio ou glifo removido dele): a textura fica transparente até a próxima
+        // mudança de texto.
+        let _ = self.pass(&mut encoder, &tex.view, ready);
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Os textos de uma folha, desenhados juntos e copiados cada um para a sua textura. `false` =
+    /// nada foi enviado.
+    fn together(&mut self, sheet: &wgpu::Texture, page: &Page, slots: &[&mut TextSlot]) -> bool {
+        let ready = self.prepare((sheet.width(), sheet.height()), || {
+            let mut areas = Vec::new();
+            for &(i, at) in &page.cells {
+                if let Some(tex) = slots[i].texture.as_ref() {
+                    slots[i].areas(at, tex.cap, &mut areas);
+                }
+            }
+            areas
+        });
+        if !ready {
+            return false;
+        }
+        let mut encoder = self.encoder();
+        if !self.pass(&mut encoder, &sheet.create_view(&wgpu::TextureViewDescriptor::default()), true) {
+            return false;
+        }
+        for &(i, (x, y)) in &page.cells {
+            let Some(tex) = slots[i].texture.as_ref() else { continue };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: sheet,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                tex.texture.as_image_copy(),
+                wgpu::Extent3d { width: tex.cap.0, height: tex.cap.1, depth_or_array_layers: 1 },
+            );
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        true
+    }
+
+    fn encoder(&self) -> wgpu::CommandEncoder {
+        self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_text_raster") })
+    }
+}
+
+impl TextSlot {
+    /// Glifos do texto numa célula `cap` com canto em `at`; nada passa das bordas dela.
+    fn areas<'a>(&'a self, at: (u32, u32), cap: (u32, u32), out: &mut Vec<TextArea<'a>>) {
+        let px = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let bounds = TextBounds { left: px(at.0), top: px(at.1), right: px(at.0 + cap.0), bottom: px(at.1 + cap.1) };
+        let (left, top) = ((at.0 + self.pad) as f32, (at.1 + self.pad) as f32);
+        let area = |buffer: &'a Buffer, x: f32, y: f32| TextArea {
+            buffer,
+            left: left + x,
+            top: top + y,
+            scale: 1.0,
+            bounds,
+            default_color: Color::rgb(255, 255, 255),
+            custom_glyphs: &[],
+        };
+        if self.spaced_glyphs.is_empty() {
+            out.push(area(&self.buffer, 0.0, 0.0));
+        } else {
+            out.extend(self.spaced_glyphs.iter().map(|(b, x, y)| area(b, *x, *y)));
         }
     }
 }
@@ -1405,5 +1532,91 @@ mod tests {
         // Entre palavras, quebra.
         let (_, _, lines) = measure_unscaled(&mut fs, &spec("00:06 00:06", "Segoe UI", 120.0, natural * 1.2));
         assert_eq!(lines, 2);
+    }
+
+    #[test]
+    fn pack_keeps_cells_apart_and_inside() {
+        let caps: Vec<(u32, u32)> = (0..200u32).map(|i| (64 + i * 37 % 900, 16 + i * 53 % 300)).chain([(3000, 40)]).collect();
+        let pages = pack(&caps, 2048);
+        let mut seen = vec![0; caps.len()];
+        for page in &pages {
+            for (n, &(i, (x, y))) in page.cells.iter().enumerate() {
+                seen[i] += 1;
+                let (w, h) = caps[i];
+                assert!(x + w <= page.size.0 && y + h <= page.size.1);
+                for &(j, (ox, oy)) in &page.cells[n + 1..] {
+                    let (ow, oh) = caps[j];
+                    assert!(x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y, "{i} sobre {j}");
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n == 1));
+        assert!(pages.iter().any(|p| p.size == (3000, 40) && p.cells.len() == 1));
+    }
+
+    /// Textos desenhados juntos na folha saem iguais, byte a byte, aos desenhados um por vez.
+    #[test]
+    fn sheet_matches_one_by_one() {
+        let Ok(gpu) = crate::gpu::GpuContext::new_headless() else { return };
+        let (device, queue) = (gpu.device(), gpu.queue());
+        let render = |together: bool| -> Vec<Vec<u8>> {
+            let mut ts = TextSystem::new(device, queue);
+            ts.register_font_file(Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"));
+            // A segunda volta troca os textos nas mesmas texturas: não pode sobrar nada do anterior.
+            for lap in 0..2 {
+                ts.begin_pass();
+                for i in 0..90usize {
+                    let text = format!("Ágil {} {}", i * 31, &"jogo novo da lista"[..if lap == 0 { 18 } else { i % 18 }]);
+                    let spec = TextSpec {
+                        text: &text,
+                        font_id: "DejaVu Sans",
+                        size_px: 11.0 + (i % 13) as f32 * 3.5,
+                        weight: 700,
+                        line_spacing: 0.0,
+                        letter_spacing_em: if i % 5 == 0 { 0.08 } else { 0.0 },
+                        align: TextAlignment::Start,
+                        max_width_px: if i % 7 == 0 { 120.0 } else { 0.0 },
+                        stretch: 1.0,
+                        stem_compensation: 0.0,
+                    };
+                    ts.update(device, &i.to_string(), &spec);
+                    if !together {
+                        ts.flush(device, queue);
+                    }
+                }
+                ts.flush(device, queue);
+            }
+            (0..90).map(|i| pixels(device, queue, &ts.slots[&i.to_string()].texture.as_ref().unwrap().texture)).collect()
+        };
+        let (one, all) = (render(false), render(true));
+        assert!(one.iter().all(|t| t.iter().any(|&b| b != 0)), "algum texto saiu vazio");
+        for (i, (a, b)) in one.iter().zip(&all).enumerate() {
+            assert!(a == b, "texto {i} difere");
+        }
+    }
+
+    fn pixels(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+        let (w, h) = (tex.width(), tex.height());
+        let row = round_up(w * 4, 256);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            tex.size(),
+        );
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::Maintain::Wait);
+        let data = buf.slice(..).get_mapped_range();
+        data.chunks(row as usize).flat_map(|r| r[..w as usize * 4].iter().copied()).collect()
     }
 }

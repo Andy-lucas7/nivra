@@ -75,3 +75,24 @@ fn primeira_imagem() {
         eprintln!("warm {warm}: pior quadro {:.2} ms (mediana), preparo {:.2} ms", worst[4], ready[4]);
     }
 }
+
+/// Uma tela nova: 70 textos que nunca apareceram, no mesmo quadro.
+#[test]
+#[ignore = "medição"]
+fn textos_novos() {
+    let Some((mut r, mut s)) = screen() else { return };
+    let mut times: Vec<f32> = (0..9)
+        .map(|lap| {
+            ms(frame(&mut r, &mut s, |r| {
+                let mut p = r.back(1.0);
+                for i in 0..70 {
+                    let font = nivra::Font::new("DejaVu Sans", 14.0 + (i % 8) as f32 * 3.0, 700);
+                    p.text(1, &format!("{lap}.{i}"), &format!("Jogo {}", lap * 100 + i), font, [(i % 7) as f32 * 260.0, (i / 7) as f32 * 90.0], [1.0; 4]);
+                }
+            }))
+        })
+        .collect();
+    let first = times[0];
+    times.sort_by(f32::total_cmp);
+    eprintln!("70 textos novos: primeiro quadro {first:.2} ms, mediana {:.2} ms", times[4]);
+}
