@@ -94,16 +94,13 @@ fn screen() -> Option<(Renderer, nivra::gpu::WindowSurface, comum::Pixels)> {
     Some(t)
 }
 
-/// Desenha `f` com as imagens já carregadas. Elas entram inteiras antes do primeiro desenho: pedidas
-/// no meio dele, a redução guardada dependeria de quando a decodificação terminasse, e o fundo feito
-/// dela difere em até 3/255 do feito da inteira.
+/// Desenha `f` até as imagens terminarem de carregar.
 fn show(r: &mut Renderer, s: &mut nivra::gpu::WindowSurface, arts: &[PathBuf], f: Frame) {
     loop {
-        r.begin(SIZE);
+        draw(r, arts, f);
+        r.present(s, [0.0, 0.0, 0.0, 1.0]);
         let mut p = r.back(1.0);
-        let ready = arts.iter().filter(|a| p.image(a).is_some()).count();
-        r.finish();
-        if ready == arts.len() {
+        if arts.iter().all(|a| p.image(a).is_some()) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
