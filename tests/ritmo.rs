@@ -105,3 +105,21 @@ fn fileira_de_capas_chegando() {
     let n = worst.len();
     eprintln!("24 capas de 1920x1080 em {:.0} ms: {n} quadros, p50 {:.2} ms, p95 {:.2} ms, pior {:.2} ms", ms(t0.elapsed()), worst[n / 2], worst[n * 95 / 100], worst[n - 1]);
 }
+
+/// A abertura do app: o primeiro quadro que pede imagens, num motor recém-criado.
+#[test]
+#[ignore = "medição"]
+fn primeiro_quadro_com_capas() {
+    let path = std::env::temp_dir().join("nivra-teste-ritmo-abertura.png");
+    image::RgbImage::from_fn(640, 360, |x, y| image::Rgb([x as u8, y as u8, 90])).save(&path).unwrap();
+    let mut first: Vec<f32> = Vec::new();
+    for _ in 0..9 {
+        let Some((mut r, mut s)) = screen() else { return };
+        frame(&mut r, &mut s, |_| {});
+        first.push(ms(frame(&mut r, &mut s, |r| {
+            let _ = r.back(1.0).image_for(&path, Need::Full);
+        })));
+    }
+    first.sort_by(f32::total_cmp);
+    eprintln!("primeiro quadro com capas: mediana {:.2} ms, pior {:.2} ms", first[4], first[8]);
+}

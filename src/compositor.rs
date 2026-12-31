@@ -14,7 +14,7 @@
 
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -257,9 +257,13 @@ pub struct Compositor2D {
     free: Vec<u32>,
     max_texture_dim: u32,
     next_version: u64,
-    /// Gerador de mips (criado no 1º upload de imagem com mips).
-    mipgen: Option<Arc<MipGenerator>>,
+    /// Gerador de mips, criado por quem o usar primeiro (ver [`SharedMips`]).
+    mipgen: SharedMips,
 }
+
+/// Gerador de mips dividido com as threads que preparam imagens. Criá-lo compila shaders: pedir uma
+/// imagem não pode custar isso ao quadro, então quem cria é a primeira thread que precisar dele.
+pub type SharedMips = Arc<OnceLock<MipGenerator>>;
 
 /// Textura vazia de uma imagem e quantos mips ela tem.
 fn image_texture(device: &wgpu::Device, width: u32, height: u32, mipped: bool) -> (wgpu::Texture, u32) {
@@ -292,7 +296,7 @@ pub struct Upload {
 impl Upload {
     /// `rgba`: pixels pré-multiplicados, linhas de `width * 4` bytes. `None` se não fecham com o
     /// tamanho ou se ele passa do que o device aceita.
-    pub fn prepare(device: &wgpu::Device, mipgen: &MipGenerator, width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+    pub fn prepare(device: &wgpu::Device, mipgen: &OnceLock<MipGenerator>, width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
         let max = device.limits().max_texture_dimension_2d;
         let row = width as usize * 4;
         if width == 0 || height == 0 || width > max || height > max || rgba.len() != row.checked_mul(height as usize)? {
@@ -323,7 +327,9 @@ impl Upload {
             texture.as_image_copy(),
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
+        mipgen
+            .get_or_init(|| MipGenerator::new(device))
+            .generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
         Some(Self { texture, commands: encoder.finish() })
     }
 }
@@ -442,7 +448,7 @@ impl Compositor2D {
             textures: Vec::new(),
             free: Vec::new(),
             max_texture_dim: device.limits().max_texture_dimension_2d,
-            mipgen: None,
+            mipgen: SharedMips::default(),
             next_version: 1,
         };
         this.install_white(device, queue);
@@ -619,7 +625,7 @@ impl Compositor2D {
             },
         );
         if mips > 1 {
-            let mipgen = self.mip_generator(device);
+            let mipgen = self.mipgen.get_or_init(|| MipGenerator::new(device));
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("nivra_c2d_image_mips"),
             });
@@ -631,8 +637,8 @@ impl Compositor2D {
 
     /// O gerador de mips deste compositor, para quem prepara texturas em outra thread
     /// ([`Upload::prepare`]).
-    pub fn mip_generator(&mut self, device: &wgpu::Device) -> Arc<MipGenerator> {
-        Arc::clone(self.mipgen.get_or_insert_with(|| Arc::new(MipGenerator::new(device))))
+    pub fn mip_generator(&self) -> SharedMips {
+        Arc::clone(&self.mipgen)
     }
 
     /// Fica com uma textura já criada (RGBA8, `TEXTURE_BINDING`).

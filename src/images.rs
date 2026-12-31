@@ -15,8 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 
 use crate::bake::{BackdropBlur, Baker, Recipe, SourceImage, BAKED};
-use crate::compositor::{Compositor2D, TextureId, Upload};
-use crate::mipgen::MipGenerator;
+use crate::compositor::{Compositor2D, SharedMips, TextureId, Upload};
 
 #[derive(Clone, Copy)]
 pub struct ImageEntry {
@@ -221,7 +220,7 @@ struct Job {
     device: wgpu::Device,
     /// Não é usada: gravar comandos com a fila já solta (janela fechada no meio) é pânico no wgpu.
     _queue: wgpu::Queue,
-    mipgen: Arc<MipGenerator>,
+    mipgen: SharedMips,
     done: Arc<AtomicBool>,
     owner: Weak<()>,
 }
@@ -242,34 +241,66 @@ impl Job {
 /// biblioteca grande lançava dezenas de decodificações juntas, disputava a CPU com o loop de
 /// render e esgotava a RAM. O que está na tela sai primeiro.
 struct Pool {
-    queue: std::sync::Mutex<Vec<Job>>,
+    queue: std::sync::Mutex<Queue>,
     ready: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: Vec<Job>,
+    /// Trabalhos em andamento de imagens da tela, e se há um de adiantamento.
+    on_screen: usize,
+    ahead: bool,
+}
+
+impl Queue {
+    /// O próximo trabalho e se é de imagem da tela. O adiantamento espera a tela terminar e anda um
+    /// por vez: criar texturas trava o alocador do device, que o desenho também usa.
+    fn take(&mut self) -> Option<(Job, bool)> {
+        self.jobs.retain(|j| j.owner.strong_count() > 0);
+        if let Some(i) = self.jobs.iter().rposition(|j| j.needs.on_screen.load(Ordering::Relaxed)) {
+            self.on_screen += 1;
+            return Some((self.jobs.remove(i), true));
+        }
+        if self.on_screen > 0 || self.ahead {
+            return None;
+        }
+        let job = self.jobs.pop()?;
+        self.ahead = true;
+        Some((job, false))
+    }
 }
 
 fn pool() -> &'static Arc<Pool> {
     static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let pool = Arc::new(Pool { queue: std::sync::Mutex::new(Vec::new()), ready: std::sync::Condvar::new() });
+        let pool = Arc::new(Pool { queue: std::sync::Mutex::new(Queue::default()), ready: std::sync::Condvar::new() });
         let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 4));
         for i in 0..workers {
             let p = Arc::clone(&pool);
             let _ = std::thread::Builder::new().name(format!("nivra-image-decode-{i}")).spawn(move || loop {
-                let job = {
+                let (job, on_screen) = {
                     let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         // Primeiro o que está na tela; dentro de cada grupo, o último pedido.
-                        let next = q.iter().rposition(|j| j.needs.on_screen.load(Ordering::Relaxed)).or(q.len().checked_sub(1));
-                        if let Some(i) = next {
-                            break q.remove(i);
+                        if let Some(next) = q.take() {
+                            break next;
                         }
                         q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                if job.owner.strong_count() == 0 {
-                    continue;
-                }
                 // Um pânico (decoder, device perdido) custa a imagem, não a thread.
                 let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).unwrap_or_default();
+                {
+                    let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    if on_screen {
+                        q.on_screen -= 1;
+                    } else {
+                        q.ahead = false;
+                    }
+                }
+                // O adiantamento pode estar esperando este terminar.
+                p.ready.notify_all();
                 let delivered = job.tx.send(ready).is_ok();
                 job.done.store(true, Ordering::Release);
                 if delivered {
@@ -382,8 +413,11 @@ impl ImageCache {
         };
         wait.asked = tick;
         wait.needs.add(need);
-        if on_screen {
-            wait.needs.on_screen.store(true, Ordering::Relaxed);
+        if on_screen && !wait.needs.on_screen.swap(true, Ordering::Relaxed) {
+            // Passou à frente do adiantamento. Pela trava: um trabalhador entre olhar a fila e dormir
+            // perderia o aviso.
+            drop(pool().queue.lock().unwrap_or_else(|e| e.into_inner()));
+            pool().ready.notify_one();
         }
         if full {
             // Já subiu o bastante neste quadro: a imagem pronta espera o próximo.
@@ -531,7 +565,7 @@ impl ImageCache {
         let pool = pool();
         let owner = Arc::new(());
         let needs = Arc::new(Needs { all: std::sync::Mutex::new(vec![need]), on_screen: AtomicBool::new(on_screen) });
-        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push(Job {
+        pool.queue.lock().unwrap_or_else(|e| e.into_inner()).jobs.push(Job {
             path: path.to_path_buf(),
             max_dim: compositor.max_texture_dim(),
             viewport,
@@ -539,7 +573,7 @@ impl ImageCache {
             tx,
             device: device.clone(),
             _queue: queue.clone(),
-            mipgen: compositor.mip_generator(device),
+            mipgen: compositor.mip_generator(),
             done: Arc::clone(&self.completed),
             owner: Arc::downgrade(&owner),
         });
