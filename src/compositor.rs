@@ -14,6 +14,7 @@
 
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -234,7 +235,7 @@ impl QuadInstance {
 struct TextureEntry {
     bind_group: Option<wgpu::BindGroup>,
     /// Textura própria (imagens). `None` para views emprestadas (slots de texto).
-    _owned: Option<wgpu::Texture>,
+    owned: Option<wgpu::Texture>,
     /// View da textura própria (o vidro óptico a usa como backdrop). `None` para views emprestadas:
     /// o dono (texto, vídeo) é quem entrega a view nesse caso.
     view: Option<wgpu::TextureView>,
@@ -256,7 +257,103 @@ pub struct Compositor2D {
     max_texture_dim: u32,
     next_version: u64,
     /// Gerador de mips (criado no 1º upload de imagem com mips).
-    mipgen: Option<crate::mipgen::MipGenerator>,
+    mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
+}
+
+fn image_texture(width: u32, height: u32, mips: u32) -> wgpu::TextureDescriptor<'static> {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    if mips > 1 {
+        usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
+    wgpu::TextureDescriptor {
+        label: Some("nivra_c2d_image"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: mips,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[],
+    }
+}
+
+/// Imagem já na memória que a GPU lê, com a cópia e os mips gravados: falta só o submit.
+pub(crate) struct ReadyTexture {
+    texture: wgpu::Texture,
+    commands: wgpu::CommandBuffer,
+}
+
+/// Prepara imagens em qualquer thread. Uma arte de tela cheia são 8 MB: criar a textura e copiar isso
+/// custava um quadro inteiro a quem desenha.
+#[derive(Clone)]
+pub struct Uploader {
+    device: wgpu::Device,
+    mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
+}
+
+/// Pixels já na memória que a GPU lê. Ver [`Uploader::pixels`] e [`Compositor2D::put_pixels`].
+pub struct Pixels {
+    buffer: wgpu::Buffer,
+    stride: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Pixels {
+    fn copy_to(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.stride), rows_per_image: Some(self.height) },
+            },
+            texture.as_image_copy(),
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+    }
+}
+
+impl Uploader {
+    /// Copia `rgba` (pré-multiplicado, `width`×`height`×4 bytes) para a memória que a GPU lê. `None` =
+    /// tamanho errado ou GPU perdida.
+    pub fn pixels(&self, width: u32, height: u32, rgba: &[u8]) -> Option<Pixels> {
+        let row = width as usize * 4;
+        if row == 0 || height == 0 || rgba.len() != row * height as usize {
+            return None;
+        }
+        crate::gpu::survives(|| self.stage(width, height, row, rgba))
+    }
+
+    fn stage(&self, width: u32, height: u32, row: usize, rgba: &[u8]) -> Pixels {
+        // Cada linha da cópia começa num múltiplo de 256 bytes.
+        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nivra_c2d_image"),
+            size: (stride * height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut out = buffer.slice(..).get_mapped_range_mut();
+            for (to, from) in out.chunks_exact_mut(stride).zip(rgba.chunks_exact(row)) {
+                to[..row].copy_from_slice(from);
+            }
+        }
+        buffer.unmap();
+        Pixels { buffer, stride: stride as u32, width, height }
+    }
+
+    /// Imagem com mips, falta só o submit.
+    pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
+        let device = &self.device;
+        let pixels = self.pixels(width, height, rgba)?;
+        let mips = 32 - width.max(height).leading_zeros();
+        let texture = device.create_texture(&image_texture(width, height, mips));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_image") });
+        pixels.copy_to(&mut encoder, &texture);
+        let mipgen = self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
+        mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
+        Some(ReadyTexture { commands: encoder.finish(), texture })
+    }
 }
 
 impl Compositor2D {
@@ -373,7 +470,7 @@ impl Compositor2D {
             textures: Vec::new(),
             free: Vec::new(),
             max_texture_dim: device.limits().max_texture_dimension_2d,
-            mipgen: None,
+            mipgen: Arc::default(),
             next_version: 1,
         };
         this.install_white(device, queue);
@@ -393,7 +490,7 @@ impl Compositor2D {
         if id.is_none() {
             self.textures.push(TextureEntry {
                 bind_group: None,
-                _owned: None,
+                owned: None,
                 view: None,
                 version: 0,
                 alias: None,
@@ -432,7 +529,7 @@ impl Compositor2D {
         let version = self.bump_version();
         self.insert_entry(TextureEntry {
             bind_group: None,
-            _owned: None,
+            owned: None,
             view: None,
             version,
             alias: Some(target),
@@ -496,6 +593,33 @@ impl Compositor2D {
         self.create_texture_rgba_ext(device, queue, width, height, premultiplied_rgba, false)
     }
 
+    /// Mostra `pixels` em `slot`: para uma imagem que muda várias vezes por segundo (tela capturada). Do
+    /// mesmo tamanho, os pixels são trocados no lugar; senão a textura é refeita (sem mips). A cópia da
+    /// memória já foi feita por [`Uploader::pixels`], em qualquer thread.
+    pub fn put_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<TextureId>, pixels: &Pixels) {
+        let size = (pixels.width, pixels.height);
+        let version = self.bump_version();
+        let fits = slot.and_then(|id| self.textures.get_mut(id.0 as usize)).filter(|e| {
+            e.owned.as_ref().is_some_and(|t| (t.width(), t.height(), t.mip_level_count()) == (size.0, size.1, 1))
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_pixels") });
+        if let Some((entry, texture)) = fits.and_then(|e| e.owned.clone().map(|t| (e, t))) {
+            pixels.copy_to(&mut encoder, &texture);
+            entry.version = version;
+        } else {
+            if let Some(old) = slot.take() {
+                self.release_texture(old);
+            }
+            if size.0.max(size.1) > self.max_texture_dim {
+                return;
+            }
+            let texture = device.create_texture(&image_texture(size.0, size.1, 1));
+            pixels.copy_to(&mut encoder, &texture);
+            *slot = Some(self.insert_owned(device, texture));
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+    }
+
     /// Como `create_texture_rgba`, com cadeia de mips gerada na GPU (imagens estáticas: evita
     /// cintilar quando reduzidas por escala/parallax).
     pub fn create_texture_rgba_mipped(
@@ -529,66 +653,47 @@ impl Compositor2D {
         {
             return None;
         }
-        let mips = if mipped { 32 - width.max(height).leading_zeros() } else { 1 };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nivra_c2d_image"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: if mips > 1 {
-                wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
-            } else {
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
-            },
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            premultiplied_rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        if mips > 1 {
-            let mipgen = self
-                .mipgen
-                .get_or_insert_with(|| crate::mipgen::MipGenerator::new(device));
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nivra_c2d_image_mips"),
-            });
-            mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
-            queue.submit(std::iter::once(encoder.finish()));
+        if mipped {
+            let ready = self.uploader(device).prepare(width, height, premultiplied_rgba)?;
+            return Some(self.adopt(device, queue, ready));
         }
+        let texture = device.create_texture(&image_texture(width, height, 1));
+        queue.write_texture(
+            texture.as_image_copy(),
+            premultiplied_rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
+            texture.size(),
+        );
+        Some(self.insert_owned(device, texture))
+    }
+
+    /// O que uma thread precisa para deixar uma imagem pronta para a GPU.
+    pub fn uploader(&self, device: &wgpu::Device) -> Uploader {
+        Uploader { device: device.clone(), mipgen: Arc::clone(&self.mipgen) }
+    }
+
+    /// Envia uma imagem preparada por um [`Uploader`]: aqui sobra só o submit.
+    pub(crate) fn adopt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ready: ReadyTexture) -> TextureId {
+        queue.submit(std::iter::once(ready.commands));
+        self.insert_owned(device, ready.texture)
+    }
+
+    fn insert_owned(&mut self, device: &wgpu::Device, texture: wgpu::Texture) -> TextureId {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.bind_view_group(device, &view);
         let version = self.bump_version();
-        Some(self.insert_entry(TextureEntry {
+        self.insert_entry(TextureEntry {
             bind_group: Some(bind_group),
-            _owned: Some(texture),
+            owned: Some(texture),
             view: Some(view),
             version,
             alias: None,
-        }))
+        })
+    }
+
+    /// Cria já o gerador de mips.
+    pub(crate) fn warm_mips(&mut self, device: &wgpu::Device) {
+        self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
     }
 
     /// Como `bind_view`, mas guarda a view: `texture_view(id)` passa a devolvê-la (o vidro óptico
@@ -621,7 +726,7 @@ impl Compositor2D {
             if id != TextureId::WHITE {
                 if let Some(slot) = self.textures.get_mut(id.0 as usize) {
                     slot.bind_group = Some(bind_group);
-                    slot._owned = None;
+                    slot.owned = None;
                     slot.view = None;
                     slot.version = version;
                     slot.alias = None;
@@ -631,7 +736,7 @@ impl Compositor2D {
         }
         self.insert_entry(TextureEntry {
             bind_group: Some(bind_group),
-            _owned: None,
+            owned: None,
             view: None,
             version,
             alias: None,
@@ -644,9 +749,9 @@ impl Compositor2D {
             return;
         }
         if let Some(slot) = self.textures.get_mut(id.0 as usize) {
-            if slot.bind_group.is_some() || slot._owned.is_some() || slot.alias.is_some() {
+            if slot.bind_group.is_some() || slot.owned.is_some() || slot.alias.is_some() {
                 slot.bind_group = None;
-                slot._owned = None;
+                slot.owned = None;
                 slot.view = None;
                 slot.version = 0;
                 slot.alias = None;

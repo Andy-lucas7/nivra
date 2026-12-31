@@ -52,6 +52,9 @@ pub struct SourceImage {
 
 /// Receita de uma família de imagens assadas. Registre com `ImageCache::register_recipe`.
 pub trait Recipe {
+    /// Compila os efeitos que `draw` vai usar ([`crate::Renderer::warm`]), para o primeiro desenho
+    /// não esperar por eles no meio de um quadro.
+    fn warm(&mut self, _run: &BakeRun<'_>) {}
     fn source(&self, args: &str) -> Option<RecipeSource>;
     /// Desenha e devolve a textura final com o tamanho. `None` = não dá para desenhar.
     fn draw(&mut self, run: &mut BakeRun<'_>, args: &str, source: Option<&SourceImage>) -> Option<(wgpu::TextureView, (u32, u32))>;
@@ -239,6 +242,13 @@ impl Baker {
         let device = run.device;
         queue.submit(std::iter::once(run.encoder.finish()));
         (compositor.bind_owned_view(device, None, view), size.0, size.1)
+    }
+
+    pub(crate) fn warm<'r>(&self, recipes: impl Iterator<Item = &'r mut Box<dyn Recipe>>, device: &wgpu::Device) {
+        let run = self.run(device);
+        for recipe in recipes {
+            recipe.warm(&run);
+        }
     }
 
     /// Desenha a receita e guarda o resultado no compositor.

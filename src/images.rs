@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 
 use crate::bake::{BackdropBlur, Baker, Recipe, SourceImage, BAKED};
-use crate::compositor::{Compositor2D, TextureId};
+use crate::compositor::{Compositor2D, ReadyTexture, TextureId, Uploader};
 
 #[derive(Clone, Copy)]
 pub struct ImageEntry {
@@ -105,6 +105,14 @@ struct DecodedImage {
     rgba: Vec<u8>,
 }
 
+/// Imagem decodificada e já preparada para a GPU.
+struct ReadyImage {
+    full: (u32, u32),
+    level: usize,
+    size: (u32, u32),
+    texture: ReadyTexture,
+}
+
 /// Uma redução na GPU.
 struct Loaded {
     id: TextureId,
@@ -160,11 +168,11 @@ pub struct ImageCache {
 
 /// Envios à GPU por quadro e tempo máximo gasto neles: o resto fica para o quadro seguinte.
 const UPLOADS_PER_FRAME: u32 = 3;
-const UPLOAD_MS_PER_FRAME: f32 = 4.0;
+const UPLOAD_MS_PER_FRAME: f32 = 2.0;
 
 /// Imagem na fila, decodificando ou pronta esperando a vez de subir para a GPU.
 struct Pending {
-    rx: mpsc::Receiver<Option<DecodedImage>>,
+    rx: mpsc::Receiver<Option<ReadyImage>>,
     /// Último pedido dela (`ImageCache::tick`).
     asked: u64,
     /// Enquanto existir, ainda há quem queira a imagem: a fila pula os trabalhos sem dono.
@@ -198,7 +206,8 @@ struct Job {
     max_dim: u32,
     viewport: (u32, u32),
     needs: Arc<Needs>,
-    tx: mpsc::Sender<Option<DecodedImage>>,
+    tx: mpsc::Sender<Option<ReadyImage>>,
+    uploader: Uploader,
     done: Arc<AtomicBool>,
     owner: Weak<()>,
 }
@@ -231,8 +240,12 @@ fn pool() -> &'static Arc<Pool> {
                 if job.owner.strong_count() == 0 {
                     continue;
                 }
-                let decoded = ImageCache::decode(&job.path, job.max_dim, job.viewport, &job.needs);
-                let delivered = job.tx.send(decoded).is_ok();
+                let ready = ImageCache::decode(&job.path, job.max_dim, job.viewport, &job.needs).and_then(|img| {
+                    // Com a GPU perdida a wgpu entra em pânico: a thread continua viva para a próxima GPU.
+                    let texture = crate::gpu::survives(|| job.uploader.prepare(img.size.0, img.size.1, &img.rgba)).flatten()?;
+                    Some(ReadyImage { full: img.full, level: img.level, size: img.size, texture })
+                });
+                let delivered = job.tx.send(ready).is_ok();
                 job.done.store(true, Ordering::Release);
                 if delivered {
                     if let Some(wake) = IMAGE_WAKER.get() {
@@ -318,7 +331,7 @@ impl ImageCache {
             return self.bake(key, &spec, viewport, compositor, device, queue);
         }
         let Some(wait) = self.pending.get_mut(&key) else {
-            self.spawn_decode(path, key, compositor.max_texture_dim(), viewport, need);
+            self.spawn_decode(path, key, compositor.max_texture_dim(), viewport, need, compositor.uploader(device));
             return shown;
         };
         wait.asked = tick;
@@ -328,18 +341,17 @@ impl ImageCache {
             self.backlog = true;
             return shown;
         }
-        let decoded = match wait.rx.try_recv() {
-            Ok(decoded) => decoded,
+        let ready = match wait.rx.try_recv() {
+            Ok(ready) => ready,
             Err(mpsc::TryRecvError::Empty) => return shown,
             // Thread caiu (pânico no decoder): trata como falha.
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         self.pending.remove(&key);
         let t0 = std::time::Instant::now();
-        let loaded = decoded.and_then(|img| {
-            compositor
-                .create_texture_rgba_mipped(device, queue, img.size.0, img.size.1, &img.rgba)
-                .map(|id| (img.full, img.level, Loaded { id, size: img.size, used: tick }))
+        let loaded = ready.map(|img| {
+            let id = compositor.adopt(device, queue, img.texture);
+            (img.full, img.level, Loaded { id, size: img.size, used: tick })
         });
         self.uploads += 1;
         self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
@@ -364,6 +376,14 @@ impl ImageCache {
         }
         self.trim(self.budget.unwrap_or(auto_budget(self.viewport)), compositor);
         entry
+    }
+
+    /// Compila já os shaders das imagens e das receitas registradas. Ver [`crate::Renderer::warm`].
+    pub(crate) fn warm(&mut self, compositor: &mut Compositor2D, device: &wgpu::Device) {
+        std::thread::scope(|s| {
+            s.spawn(|| compositor.warm_mips(device));
+            self.baker.get_or_insert_with(|| Baker::new(device)).warm(self.recipes.values_mut(), device);
+        });
     }
 
     /// Ensina a desenhar os caminhos `baked_path(kind, ..)`.
@@ -402,7 +422,10 @@ impl ImageCache {
         self.uploads += 1;
         let baker = self.baker.get_or_insert_with(|| Baker::new(device));
         let recipe = self.recipes.get_mut(kind)?;
-        let Some((id, w, h)) = baker.bake(recipe.as_mut(), args, source.as_ref(), compositor, device, queue) else {
+        let t0 = std::time::Instant::now();
+        let baked = baker.bake(recipe.as_mut(), args, source.as_ref(), compositor, device, queue);
+        self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
+        let Some((id, w, h)) = baked else {
             self.failed.insert(key);
             return None;
         };
@@ -449,7 +472,7 @@ impl ImageCache {
         }
     }
 
-    fn spawn_decode(&mut self, path: &Path, key: String, max_dim: u32, viewport: (u32, u32), need: Need) {
+    fn spawn_decode(&mut self, path: &Path, key: String, max_dim: u32, viewport: (u32, u32), need: Need, uploader: Uploader) {
         let (tx, rx) = mpsc::channel();
         let pool = pool();
         let owner = Arc::new(());
@@ -460,6 +483,7 @@ impl ImageCache {
             viewport,
             needs: Arc::clone(&needs),
             tx,
+            uploader,
             done: Arc::clone(&self.completed),
             owner: Arc::downgrade(&owner),
         });

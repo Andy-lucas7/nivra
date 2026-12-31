@@ -25,12 +25,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use cosmic_text::{
     fontdb, Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
     Wrap,
 };
-use glyphon::{Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
+use glyphon::{
+    Cache, ColorMode, ContentType, CustomGlyph, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+};
 
 /// Callback de plataforma que resolve apenas os arquivos de fonte (`.ttf/.otf/.ttc/.otc`) de uma
 /// família específica, sem carregar todas as fontes do sistema operacional.
@@ -194,8 +197,7 @@ impl TextKey {
 }
 
 struct SlotTexture {
-    /// Mantém a textura viva (a view a referencia internamente, mas o dono é o slot).
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     cap: (u32, u32),
 }
@@ -212,6 +214,8 @@ struct TextSlot {
     texture: Option<SlotTexture>,
     tex_gen: u64,
     needs_raster: bool,
+    /// A textura atual já teve um texto desenhado.
+    painted: bool,
     used_serial: u64,
     /// Alongamento aplicado (>1 = textura vinda do `GlyphStretcher`).
     stretch: f32,
@@ -221,19 +225,18 @@ struct TextSlot {
 
 // ───────────────────────── TextSystem ─────────────────────────
 
-pub struct TextSystem {
-    font_system: FontSystem,
-    swash: SwashCache,
-    atlas: TextAtlas,
-    viewport: Viewport,
-    renderer: TextRenderer,
+/// As fontes e o que já se sabe delas. Não depende da GPU: o app monta uma em outra thread com
+/// [`FontBook::warm`], enquanto o device é criado, e a entrega com [`TextSystem::set_fonts`]. A
+/// primeira vez de cada fonte custa milissegundos (ler o arquivo e percorrer os glifos dele).
+pub struct FontBook {
+    system: FontSystem,
     /// `font_id` → nome real da família no banco (`None` = usar a sans-serif genérica).
     families: HashMap<String, Option<String>>,
     /// `font_id` → família do arquivo de fonte do projeto (`TextContent::font_path`). Sobrevive a
     /// `fonts_changed` (é a origem, não um cache).
     aliases: HashMap<String, String>,
     /// Incrementa quando o banco de fontes muda: todo slot refaz o shaping.
-    font_generation: u64,
+    generation: u64,
     /// Resolução pontual de fontes do SO (injetada pela plataforma).
     resolver: Option<FontResolver>,
     /// Famílias normalizadas já consultadas no `resolver`.
@@ -242,54 +245,72 @@ pub struct TextSystem {
     loaded_files: HashSet<String>,
     /// Fallback sans-serif leve (`Segoe UI` / `Arial`) já inicializado.
     fallback_loaded: bool,
+}
+
+pub struct TextSystem {
+    fonts: FontBook,
+    swash: SwashCache,
+    atlas: TextAtlas,
+    viewport: Viewport,
+    renderer: TextRenderer,
     slots: HashMap<String, TextSlot>,
     stretcher: Option<Box<dyn GlyphStretcher>>,
     /// Última geração de textura entregue: nenhum slot repete a de outro, nem a de um já solto.
     last_tex_gen: u64,
     rasters: u64,
     serial: u64,
+    /// Folha em que os textos novos são desenhados juntos, e a última passada que a usou.
+    sheet: Option<wgpu::Texture>,
+    sheet_serial: u64,
+    budget: Option<Duration>,
     max_texture_dim: u32,
 }
 
-impl TextSystem {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let font_system =
-            FontSystem::new_with_locale_and_db(TEXT_ATLAS_LOCALE.to_string(), fontdb::Database::new());
-        let cache = Cache::new(device);
-        let viewport = Viewport::new(device, &cache);
-        // `Web`: valores já na codificação da tela, em textura linear (sem conversão de gama).
-        let mut atlas =
-            TextAtlas::with_color_mode(device, queue, &cache, TEXT_TEXTURE_FORMAT, ColorMode::Web);
-        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+impl Default for FontBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontBook {
+    /// Sem fonte nenhuma. No Windows, as famílias pedidas e não registradas saem das fontes instaladas.
+    pub fn new() -> Self {
         Self {
-            font_system,
-            swash: SwashCache::new(),
-            atlas,
-            viewport,
-            renderer,
+            system: FontSystem::new_with_locale_and_db(TEXT_ATLAS_LOCALE.to_string(), fontdb::Database::new()),
             families: HashMap::new(),
             aliases: HashMap::new(),
-            font_generation: 0,
+            generation: 0,
+            #[cfg(windows)]
+            resolver: Some(Box::new(crate::system_fonts::resolve_font_files)),
+            #[cfg(not(windows))]
             resolver: None,
             resolved_queries: HashSet::new(),
             loaded_files: HashSet::new(),
             fallback_loaded: false,
-            slots: HashMap::new(),
-            stretcher: None,
-            last_tex_gen: 0,
-            rasters: 0,
-            serial: 0,
-            max_texture_dim: device.limits().max_texture_dimension_2d,
         }
     }
 
-    /// Instala o rasterizador usado quando `TextSpec::stretch` passa de 1.
-    pub fn set_stretcher(&mut self, stretcher: Box<dyn GlyphStretcher>) {
-        self.stretcher = Some(stretcher);
-        self.fonts_changed();
+    /// Escreve `sample` uma vez em cada `(font_id, peso)` e joga fora: depois disso nenhum texto com
+    /// essas fontes e esses caracteres paga a leitura delas. Os que faltam na fonte (setas, por
+    /// exemplo) deixam pronta também a que os empresta. Chame depois de registrar tudo.
+    pub fn warm(&mut self, faces: &[(&str, u16)], sample: &str) {
+        for &(font_id, weight) in faces {
+            let family = self.resolve_family(font_id);
+            let spec = TextSpec {
+                text: sample,
+                font_id: family.as_deref().unwrap_or(font_id),
+                size_px: 16.0,
+                weight,
+                line_spacing: 0.0,
+                letter_spacing_em: 0.0,
+                align: TextAlignment::Start,
+                max_width_px: 0.0,
+                stretch: 1.0,
+                stem_compensation: 1.0,
+            };
+            let _ = shape_unscaled(&mut self.system, &spec);
+        }
     }
-
-    // ── Fontes ──
 
     /// Instala o resolvedor pontual da plataforma (ex.: consulta ao Registro do Windows).
     pub fn set_font_resolver(&mut self, resolver: FontResolver) {
@@ -301,8 +322,8 @@ impl TextSystem {
 
     /// Carrega todas as fontes (`.ttf/.otf/.ttc`) de `dir`, recursivamente.
     pub fn register_font_dir(&mut self, dir: &Path) {
-        self.font_system.db_mut().load_fonts_dir(dir);
-        for face in self.font_system.db().faces() {
+        self.system.db_mut().load_fonts_dir(dir);
+        for face in self.system.db().faces() {
             if let fontdb::Source::File(p) | fontdb::Source::SharedFile(p, _) = &face.source {
                 self.loaded_files.insert(p.to_string_lossy().to_ascii_lowercase());
             }
@@ -315,7 +336,7 @@ impl TextSystem {
         if self.loaded_files.contains(&key) {
             return false;
         }
-        if self.font_system.db_mut().load_font_file(path).is_ok() {
+        if self.system.db_mut().load_font_file(path).is_ok() {
             self.loaded_files.insert(key);
             true
         } else {
@@ -338,13 +359,13 @@ impl TextSystem {
 
     /// Carrega uma fonte de memória (ex.: extraída de um `.prism`).
     pub fn register_font_data(&mut self, data: Vec<u8>) {
-        self.font_system.db_mut().load_font_data(data);
+        self.system.db_mut().load_font_data(data);
         self.fonts_changed();
     }
 
     /// Usa uma fonte embutida no executável (`include_bytes!`) sem copiá-la para a RAM.
     pub fn register_font_static(&mut self, data: &'static [u8]) {
-        self.font_system.db_mut().load_font_source(fontdb::Source::Binary(std::sync::Arc::new(data)));
+        self.system.db_mut().load_font_source(fontdb::Source::Binary(std::sync::Arc::new(data)));
         self.fonts_changed();
     }
 
@@ -368,7 +389,7 @@ impl TextSystem {
 
     fn family_of_file(&self, path: &Path) -> Option<String> {
         let wanted = path.to_string_lossy();
-        self.font_system.db().faces().find_map(|face| {
+        self.system.db().faces().find_map(|face| {
             let src = match &face.source {
                 fontdb::Source::File(p) => p.as_path(),
                 fontdb::Source::SharedFile(p, _) => p.as_path(),
@@ -384,7 +405,7 @@ impl TextSystem {
 
     fn fonts_changed(&mut self) {
         self.families.clear();
-        self.font_generation += 1;
+        self.generation += 1;
     }
 
     /// Garante 1 família sans-serif leve (ex.: `Segoe UI` sem Emoji/Symbol) como fallback para
@@ -396,9 +417,9 @@ impl TextSystem {
         self.fallback_loaded = true;
         if let Some(existing) = SANS_FALLBACKS
             .iter()
-            .find_map(|name| find_family(self.font_system.db(), name))
+            .find_map(|name| find_family(self.system.db(), name))
         {
-            self.font_system.db_mut().set_sans_serif_family(existing.as_str());
+            self.system.db_mut().set_sans_serif_family(existing.as_str());
             return;
         }
         let mut paths = Vec::new();
@@ -419,9 +440,9 @@ impl TextSystem {
         }
         if let Some(sans) = SANS_FALLBACKS
             .iter()
-            .find_map(|name| find_family(self.font_system.db(), name))
+            .find_map(|name| find_family(self.system.db(), name))
         {
-            self.font_system.db_mut().set_sans_serif_family(sans.as_str());
+            self.system.db_mut().set_sans_serif_family(sans.as_str());
         }
         if loaded_any {
             self.fonts_changed();
@@ -436,19 +457,19 @@ impl TextSystem {
             return hit.clone();
         }
         if let Some(alias) = self.aliases.get(font_id) {
-            if let Some(found) = find_family(self.font_system.db(), alias) {
+            if let Some(found) = find_family(self.system.db(), alias) {
                 self.families.insert(font_id.to_owned(), Some(found.clone()));
                 return Some(found);
             }
         }
         let primary = primary_font_name(font_id);
         if let Some(alias) = self.aliases.get(primary) {
-            if let Some(found) = find_family(self.font_system.db(), alias) {
+            if let Some(found) = find_family(self.system.db(), alias) {
                 self.families.insert(font_id.to_owned(), Some(found.clone()));
                 return Some(found);
             }
         }
-        let mut found = find_family(self.font_system.db(), primary);
+        let mut found = find_family(self.system.db(), primary);
         if found.is_none() {
             let needle = normalize(primary);
             if !needle.is_empty() && self.resolved_queries.insert(needle) {
@@ -466,7 +487,7 @@ impl TextSystem {
                 if loaded_any {
                     self.fonts_changed();
                 }
-                found = find_family(self.font_system.db(), primary)
+                found = find_family(self.system.db(), primary)
                     .or_else(|| paths.iter().find_map(|p| self.family_of_file(p)));
                 // Persiste o alias (sobrevive a `fonts_changed()` quando outra camada carregar outra fonte).
                 if let Some(ref resolved_name) = found {
@@ -479,6 +500,121 @@ impl TextSystem {
         }
         self.families.insert(font_id.to_owned(), found.clone());
         found
+    }
+}
+
+impl TextSystem {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let cache = Cache::new(device);
+        let viewport = Viewport::new(device, &cache);
+        // `Web`: valores já na codificação da tela, em textura linear (sem conversão de gama).
+        let mut atlas =
+            TextAtlas::with_color_mode(device, queue, &cache, TEXT_TEXTURE_FORMAT, ColorMode::Web);
+        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        Self {
+            fonts: FontBook::new(),
+            swash: SwashCache::new(),
+            atlas,
+            viewport,
+            renderer,
+            slots: HashMap::new(),
+            stretcher: None,
+            last_tex_gen: 0,
+            rasters: 0,
+            serial: 0,
+            sheet: None,
+            sheet_serial: 0,
+            budget: None,
+            max_texture_dim: device.limits().max_texture_dimension_2d,
+        }
+    }
+
+    /// Dá logo ao atlas de letras o tamanho de uso e cria a folha delas. Ao crescer, o glyphon rasteriza de novo tudo o que já
+    /// está nele; crescendo aos poucos, isso caía no meio dos primeiros quadros de cada tela.
+    pub(crate) fn warm(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let side = ATLAS_SIDE.min(self.max_texture_dim);
+        let empty = Buffer::new_empty(Metrics::new(16.0, 16.0));
+        // Um desenho em branco que só cabe num atlas desse lado. É o mais antigo dele: o primeiro a sair.
+        let sheet = [CustomGlyph { id: 0, left: 0.0, top: 0.0, width: side as f32, height: side as f32, color: None, snap_to_physical_pixel: true, metadata: 0 }];
+        let mut pen = Pen {
+            device,
+            queue,
+            fonts: &mut self.fonts.system,
+            swash: &mut self.swash,
+            atlas: &mut self.atlas,
+            viewport: &mut self.viewport,
+            renderer: &mut self.renderer,
+        };
+        let edge = i32::try_from(side).unwrap_or(i32::MAX);
+        let ready = pen.prepare((side, side), || {
+            vec![TextArea {
+                buffer: &empty,
+                left: 0.0,
+                top: 0.0,
+                scale: 1.0,
+                bounds: TextBounds { left: 0, top: 0, right: edge, bottom: edge },
+                default_color: Color::rgb(255, 255, 255),
+                custom_glyphs: &sheet,
+            }]
+        });
+        // O primeiro uso do pipeline também sai daqui, e a folha fica pronta.
+        let sheet = new_sheet(device, (SHEET_WARM.0.min(self.max_texture_dim), SHEET_WARM.1));
+        let mut encoder = pen.encoder();
+        let _ = pen.pass(&mut encoder, &sheet.create_view(&wgpu::TextureViewDescriptor::default()), ready);
+        queue.submit(std::iter::once(encoder.finish()));
+        pen.atlas.trim();
+        self.sheet = Some(sheet);
+    }
+
+    /// Tempo de CPU por quadro para desenhar letras. `None` (o normal) desenha tudo de uma vez. Com um
+    /// valor, peça outro quadro enquanto [`TextSystem::has_pending`]: um texto novo que não coube aparece
+    /// num dos próximos, e a tela não perde quadro.
+    pub fn set_budget(&mut self, budget: Option<Duration>) {
+        self.budget = budget;
+    }
+
+    /// Instala o rasterizador usado quando `TextSpec::stretch` passa de 1.
+    pub fn set_stretcher(&mut self, stretcher: Box<dyn GlyphStretcher>) {
+        self.stretcher = Some(stretcher);
+        self.fonts.fonts_changed();
+    }
+
+    // ── Fontes ──
+
+    /// Troca todas as fontes pelas de `fonts`. Os textos já montados são refeitos.
+    pub fn set_fonts(&mut self, mut fonts: FontBook) {
+        fonts.generation = self.fonts.generation + 1;
+        self.fonts = fonts;
+    }
+
+    /// Ver [`FontBook::set_font_resolver`].
+    pub fn set_font_resolver(&mut self, resolver: FontResolver) {
+        self.fonts.set_font_resolver(resolver);
+    }
+
+    /// Ver [`FontBook::register_font_dir`].
+    pub fn register_font_dir(&mut self, dir: &Path) {
+        self.fonts.register_font_dir(dir);
+    }
+
+    /// Ver [`FontBook::register_font_file`].
+    pub fn register_font_file(&mut self, path: &Path) -> bool {
+        self.fonts.register_font_file(path)
+    }
+
+    /// Ver [`FontBook::register_font_data`].
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        self.fonts.register_font_data(data);
+    }
+
+    /// Ver [`FontBook::register_font_static`].
+    pub fn register_font_static(&mut self, data: &'static [u8]) {
+        self.fonts.register_font_static(data);
+    }
+
+    /// Ver [`FontBook::register_font_alias`].
+    pub fn register_font_alias(&mut self, font_id: &str, path: &Path) -> bool {
+        self.fonts.register_font_alias(font_id, path)
     }
 
     // ── Layout / raster ──
@@ -500,6 +636,9 @@ impl TextSystem {
     /// Solta os slots sem uso nas últimas `passes` passadas e devolve as chaves deles.
     pub fn sweep_idle(&mut self, passes: u64) -> Vec<String> {
         let oldest = self.serial.saturating_sub(passes);
+        if self.sheet_serial < oldest && self.sheet.as_ref().is_some_and(|t| t.width() > SHEET_WARM.0 || t.height() > SHEET_WARM.1) {
+            self.sheet = None;
+        }
         let mut dead = Vec::new();
         self.slots.retain(|key, slot| {
             let keep = slot.used_serial >= oldest;
@@ -524,6 +663,7 @@ impl TextSystem {
     /// Descarta todos os slots (hibernação de VRAM / troca de cena).
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.sheet = None;
         if let Some(st) = self.stretcher.as_mut() {
             st.clear();
         }
@@ -538,7 +678,7 @@ impl TextSystem {
         let serial = self.serial;
 
         if !self.slots.contains_key(id) {
-            let buffer = Buffer::new(&mut self.font_system, Metrics::new(16.0, 20.0));
+            let buffer = Buffer::new(&mut self.fonts.system, Metrics::new(16.0, 20.0));
             self.slots.insert(
                 id.to_owned(),
                 TextSlot {
@@ -552,6 +692,7 @@ impl TextSystem {
                     texture: None,
                     tex_gen: 0,
                     needs_raster: false,
+                    painted: false,
                     used_serial: serial,
                     stretch: 1.0,
                     stem_comp: 1.0,
@@ -562,20 +703,20 @@ impl TextSystem {
 
         if let Some(slot) = self.slots.get_mut(id) {
             slot.used_serial = serial;
-            if slot.valid && slot.font_gen == self.font_generation && slot.key.matches(spec) {
+            if slot.valid && slot.font_gen == self.fonts.generation && slot.key.matches(spec) {
                 return slot.layout;
             }
         }
 
         // Pode carregar fontes do sistema (e mudar `font_generation`) antes do shaping.
-        let family = self.resolve_family(spec.font_id);
-        let font_gen = self.font_generation;
+        let family = self.fonts.resolve_family(spec.font_id);
+        let font_gen = self.fonts.generation;
         let max_dim = self.max_texture_dim;
 
         let Some(slot) = self.slots.get_mut(id) else {
             return TextLayout::EMPTY;
         };
-        let fs = &mut self.font_system;
+        let fs = &mut self.fonts.system;
 
         let size = if spec.size_px.is_finite() {
             spec.size_px.clamp(MIN_FONT_PX, MAX_FONT_PX)
@@ -676,17 +817,20 @@ impl TextSystem {
                 format: TEXT_TEXTURE_FORMAT,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
+                    | wgpu::TextureUsages::COPY_DST
+                    // Os testes leem a textura de volta.
+                    | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             slot.texture = Some(SlotTexture {
-                _texture: texture,
+                texture,
                 view,
                 cap: (cap_w, cap_h),
             });
             self.last_tex_gen += 1;
             slot.tex_gen = self.last_tex_gen;
+            slot.painted = false;
         }
 
         let cap = slot.texture.as_ref().map_or((need_w, need_h), |t| t.cap);
@@ -718,143 +862,311 @@ impl TextSystem {
         self.slots.values().any(|s| s.needs_raster)
     }
 
-    /// Rasteriza os slots alterados. Um submit por slot: `prepare` regrava o vertex buffer e o
-    /// uniform de viewport compartilhados, e a ordem queue-write → submit garante que cada passe
-    /// veja os seus dados. Roda só quando o texto mudou (tipicamente 1× por minuto/segundo).
+    /// Rasteriza os slots alterados. Vários de uma vez são desenhados juntos numa folha e copiados
+    /// para as texturas deles: um `prepare`, um passe e um submit por folha, em vez de um por texto.
+    ///
+    /// Com um orçamento (ver [`TextSystem::set_budget`]), o que passa dele fica para os próximos quadros:
+    /// primeiro os textos que mudaram e já estavam na tela, depois os novos, na ordem em que foram pedidos.
     pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut any = false;
-        for slot in self.slots.values_mut() {
-            if !slot.needs_raster {
-                continue;
-            }
-            slot.needs_raster = false;
-            let Some(tex) = slot.texture.as_ref() else {
-                continue;
-            };
-            any = true;
-            self.rasters += 1;
-
-            // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon.
-            if slot.stretch > 1.004 {
-                if let Some(raster) = stretch_slot(self.stretcher.as_deref_mut(), &mut self.font_system, slot, tex.cap) {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex._texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &raster.rgba,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(raster.width * 4),
-                            rows_per_image: Some(raster.height),
-                        },
-                        wgpu::Extent3d { width: raster.width, height: raster.height, depth_or_array_layers: 1 },
-                    );
-                    continue;
-                }
-                // Sem contornos (fonte bitmap/emoji): cai no raster comum abaixo.
-            }
-
-            self.viewport.update(
-                queue,
-                Resolution {
-                    width: tex.cap.0,
-                    height: tex.cap.1,
-                },
-            );
-
-            let bounds = TextBounds {
-                left: 0,
-                top: 0,
-                right: i32::try_from(tex.cap.0).unwrap_or(i32::MAX),
-                bottom: i32::try_from(tex.cap.1).unwrap_or(i32::MAX),
-            };
-            let mut prepared = false;
-            for attempt in 0..2 {
-                let result = if slot.spaced_glyphs.is_empty() {
-                    let area = TextArea {
-                        buffer: &slot.buffer,
-                        left: slot.pad as f32,
-                        top: slot.pad as f32,
-                        scale: 1.0,
-                        bounds,
-                        default_color: Color::rgb(255, 255, 255),
-                        custom_glyphs: &[],
-                    };
-                    self.renderer.prepare(
-                        device,
-                        queue,
-                        &mut self.font_system,
-                        &mut self.atlas,
-                        &self.viewport,
-                        [area],
-                        &mut self.swash,
-                    )
-                } else {
-                    let areas: Vec<TextArea<'_>> = slot
-                        .spaced_glyphs
-                        .iter()
-                        .map(|(buf, gx, gy)| TextArea {
-                            buffer: buf,
-                            left: slot.pad as f32 + *gx,
-                            top: slot.pad as f32 + *gy,
-                            scale: 1.0,
-                            bounds,
-                            default_color: Color::rgb(255, 255, 255),
-                            custom_glyphs: &[],
-                        })
-                        .collect();
-                    self.renderer.prepare(
-                        device,
-                        queue,
-                        &mut self.font_system,
-                        &mut self.atlas,
-                        &self.viewport,
-                        areas,
-                        &mut self.swash,
-                    )
-                };
-                if result.is_ok() {
-                    prepared = true;
-                    break;
-                }
-                if attempt == 0 {
-                    self.atlas.trim(); // atlas cheio: libera glifos não usados e tenta de novo
-                }
-            }
-
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nivra_text_raster"),
-            });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("nivra_text_raster_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &tex.view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                if prepared {
-                    // Erro de render (glifo removido do atlas): fica a textura transparente até a
-                    // próxima mudança de texto.
-                    let _ = self.renderer.render(&self.atlas, &self.viewport, &mut pass);
-                }
-            }
-            queue.submit(std::iter::once(encoder.finish()));
+        let mut pending: Vec<&mut TextSlot> = self.slots.values_mut().filter(|s| s.needs_raster && s.texture.is_some()).collect();
+        if pending.is_empty() {
+            return;
         }
-        if any {
-            self.atlas.trim();
-            // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
+        pending.sort_unstable_by_key(|s| (!s.painted, s.tex_gen));
+        let began = Instant::now();
+        let mut pen = Pen {
+            device,
+            queue,
+            fonts: &mut self.fonts.system,
+            swash: &mut self.swash,
+            atlas: &mut self.atlas,
+            viewport: &mut self.viewport,
+            renderer: &mut self.renderer,
+        };
+        let mut rest = &mut pending[..];
+        while !rest.is_empty() {
+            let count = match self.budget {
+                None => rest.len(),
+                Some(_) => batch(rest.iter().map(|s| (s.painted, s.key.text.len()))),
+            };
+            let (now, later) = std::mem::take(&mut rest).split_at_mut(count);
+            rest = later;
+            let mut common = Vec::with_capacity(now.len());
+            for slot in now {
+                slot.needs_raster = false;
+                slot.painted = true;
+                self.rasters += 1;
+                // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon. Sem contornos
+                // (fonte bitmap/emoji), cai no raster comum.
+                if slot.stretch <= 1.004 || !pen.stretched(slot, self.stretcher.as_deref_mut()) {
+                    common.push(&**slot);
+                }
+            }
+            if !common.is_empty() {
+                self.sheet_serial = self.serial;
+                pen.batch(&common, &mut self.sheet, SHEET_SIDE.min(self.max_texture_dim));
+                // As letras do lote já estão nas texturas: o atlas pode trocá-las em vez de crescer.
+                pen.atlas.trim();
+            }
+            if self.budget.is_some_and(|b| began.elapsed() >= b) {
+                break;
+            }
+        }
+        // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
+        if !self.slots.values().any(|s| s.needs_raster) {
             self.swash = SwashCache::new();
+        }
+    }
+}
+
+// ───────────────────────── Raster ─────────────────────────
+
+/// Lado do atlas de letras depois de [`TextSystem::warm`] (1 MB): cabem as de várias telas.
+const ATLAS_SIDE: u32 = 1024;
+
+/// O desenho em branco de [`TextSystem::warm`], quando o glyphon o pede.
+fn blank(r: RasterizeCustomGlyphRequest) -> Option<RasterizedCustomGlyph> {
+    Some(RasterizedCustomGlyph { data: vec![0; usize::from(r.width) * usize::from(r.height)], content_type: ContentType::Mask })
+}
+
+/// Letras rasterizadas de uma vez quando há orçamento: o relógio só é olhado entre um lote e outro.
+const BATCH_LETTERS: usize = 30;
+
+/// Quantos textos de uma fila `(já estava na tela, letras)` entram no próximo lote. Os que já estavam na
+/// tela saem todos juntos: a caixa deles já é a do texto novo.
+fn batch(queue: impl Iterator<Item = (bool, usize)>) -> usize {
+    let (mut count, mut letters) = (0, 0);
+    for (painted, len) in queue {
+        letters += len;
+        if count > 0 && !painted && letters > BATCH_LETTERS {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Folha criada por [`TextSystem::warm`] (4 MB): cabe um lote de letras grandes. Uma maior sai depois de um
+/// tempo sem uso; esta fica, porque criar a folha no meio de um quadro custa mais que desenhar nela.
+const SHEET_WARM: (u32, u32) = (2048, 512);
+
+fn new_sheet(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nivra_text_sheet"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TEXT_TEXTURE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// Lado máximo da folha em que os textos novos são desenhados juntos.
+const SHEET_SIDE: u32 = 2048;
+
+/// Uma folha: tamanho usado e, por texto, o índice e o canto da célula.
+struct Page {
+    size: (u32, u32),
+    cells: Vec<(usize, (u32, u32))>,
+}
+
+/// Distribui células em prateleiras, das mais altas para as mais baixas. O que não cabe em `side`
+/// ganha uma folha só para si.
+fn pack(caps: &[(u32, u32)], side: u32) -> Vec<Page> {
+    let mut order: Vec<usize> = (0..caps.len()).collect();
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(caps[i].1), i));
+    let mut pages = Vec::new();
+    let mut cur = Page { size: (0, 0), cells: Vec::new() };
+    let (mut x, mut y, mut shelf) = (0, 0, 0);
+    for i in order {
+        let (w, h) = caps[i];
+        if w > side || h > side {
+            pages.push(Page { size: (w, h), cells: vec![(i, (0, 0))] });
+            continue;
+        }
+        if x + w > side {
+            (x, y, shelf) = (0, y + shelf, 0);
+        }
+        if y + h > side {
+            pages.push(std::mem::replace(&mut cur, Page { size: (0, 0), cells: Vec::new() }));
+            (x, y, shelf) = (0, 0, 0);
+        }
+        cur.cells.push((i, (x, y)));
+        cur.size = (cur.size.0.max(x + w), cur.size.1.max(y + h));
+        x += w;
+        shelf = shelf.max(h);
+    }
+    if !cur.cells.is_empty() {
+        pages.push(cur);
+    }
+    pages
+}
+
+/// O que o glyphon pede para desenhar. `prepare` regrava o vertex buffer e o uniform de viewport
+/// compartilhados: cada desenho precisa do seu submit antes do próximo.
+struct Pen<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    fonts: &'a mut FontSystem,
+    swash: &'a mut SwashCache,
+    atlas: &'a mut TextAtlas,
+    viewport: &'a mut Viewport,
+    renderer: &'a mut TextRenderer,
+}
+
+impl Pen<'_> {
+    /// Alongado: contornos vetoriais direto na textura. `false` = a fonte não tem contornos.
+    fn stretched(&mut self, slot: &TextSlot, stretcher: Option<&mut (dyn GlyphStretcher + 'static)>) -> bool {
+        let Some(tex) = slot.texture.as_ref() else { return true };
+        let Some(raster) = stretch_slot(stretcher, self.fonts, slot, tex.cap) else { return false };
+        self.queue.write_texture(
+            tex.texture.as_image_copy(),
+            &raster.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(raster.width * 4),
+                rows_per_image: Some(raster.height),
+            },
+            wgpu::Extent3d { width: raster.width, height: raster.height, depth_or_array_layers: 1 },
+        );
+        true
+    }
+
+    /// Os textos de um lote, em folhas.
+    fn batch(&mut self, slots: &[&TextSlot], sheet: &mut Option<wgpu::Texture>, side: u32) {
+        let caps: Vec<(u32, u32)> = slots.iter().map(|s| s.texture.as_ref().map_or((0, 0), |t| t.cap)).collect();
+        for page in pack(&caps, side) {
+            // Sozinho na folha (um relógio que virou, um texto enorme): direto na textura dele.
+            if let [(i, _)] = page.cells[..] {
+                self.alone(slots[i]);
+                continue;
+            }
+            if sheet.as_ref().is_none_or(|t| t.width() < page.size.0 || t.height() < page.size.1) {
+                let old = sheet.as_ref().map_or((0, 0), |t| (t.width(), t.height()));
+                *sheet = Some(new_sheet(self.device, (page.size.0.max(old.0).max(SHEET_WARM.0.min(side)), page.size.1.max(old.1).max(SHEET_WARM.1.min(side)))));
+            }
+            let Some(sheet) = sheet.as_ref() else { continue };
+            if !self.together(sheet, &page, slots) {
+                // Os glifos da folha não couberam juntos no atlas: um texto por vez cabe.
+                for &(i, _) in &page.cells {
+                    self.alone(slots[i]);
+                }
+            }
+        }
+    }
+
+    fn prepare<'t>(&mut self, size: (u32, u32), areas: impl Fn() -> Vec<TextArea<'t>>) -> bool {
+        self.viewport.update(self.queue, Resolution { width: size.0, height: size.1 });
+        for attempt in 0..2 {
+            if self
+                .renderer
+                .prepare_with_custom(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash, blank)
+                .is_ok()
+            {
+                return true;
+            }
+            if attempt == 0 {
+                self.atlas.trim(); // atlas cheio: libera glifos não usados e tenta de novo
+            }
+        }
+        false
+    }
+
+    fn pass(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, draw: bool) -> bool {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nivra_text_raster_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        draw && self.renderer.render(self.atlas, self.viewport, &mut pass).is_ok()
+    }
+
+    /// Um texto, direto na textura dele.
+    fn alone(&mut self, slot: &TextSlot) {
+        let Some(tex) = slot.texture.as_ref() else { return };
+        let ready = self.prepare(tex.cap, || {
+            let mut areas = Vec::new();
+            slot.areas((0, 0), tex.cap, &mut areas);
+            areas
+        });
+        let mut encoder = self.encoder();
+        // Sem glifos (atlas cheio ou glifo removido dele): a textura fica transparente até a próxima
+        // mudança de texto.
+        let _ = self.pass(&mut encoder, &tex.view, ready);
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Os textos de uma folha, desenhados juntos e copiados cada um para a sua textura. `false` =
+    /// nada foi enviado.
+    fn together(&mut self, sheet: &wgpu::Texture, page: &Page, slots: &[&TextSlot]) -> bool {
+        let ready = self.prepare((sheet.width(), sheet.height()), || {
+            let mut areas = Vec::new();
+            for &(i, at) in &page.cells {
+                if let Some(tex) = slots[i].texture.as_ref() {
+                    slots[i].areas(at, tex.cap, &mut areas);
+                }
+            }
+            areas
+        });
+        if !ready {
+            return false;
+        }
+        let mut encoder = self.encoder();
+        if !self.pass(&mut encoder, &sheet.create_view(&wgpu::TextureViewDescriptor::default()), true) {
+            return false;
+        }
+        for &(i, (x, y)) in &page.cells {
+            let Some(tex) = slots[i].texture.as_ref() else { continue };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: sheet,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                tex.texture.as_image_copy(),
+                wgpu::Extent3d { width: tex.cap.0, height: tex.cap.1, depth_or_array_layers: 1 },
+            );
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+        true
+    }
+
+    fn encoder(&self) -> wgpu::CommandEncoder {
+        self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_text_raster") })
+    }
+}
+
+impl TextSlot {
+    /// Glifos do texto numa célula `cap` com canto em `at`; nada passa das bordas dela.
+    fn areas<'a>(&'a self, at: (u32, u32), cap: (u32, u32), out: &mut Vec<TextArea<'a>>) {
+        let px = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        let bounds = TextBounds { left: px(at.0), top: px(at.1), right: px(at.0 + cap.0), bottom: px(at.1 + cap.1) };
+        let (left, top) = ((at.0 + self.pad) as f32, (at.1 + self.pad) as f32);
+        let area = |buffer: &'a Buffer, x: f32, y: f32| TextArea {
+            buffer,
+            left: left + x,
+            top: top + y,
+            scale: 1.0,
+            bounds,
+            default_color: Color::rgb(255, 255, 255),
+            custom_glyphs: &[],
+        };
+        if self.spaced_glyphs.is_empty() {
+            out.push(area(&self.buffer, 0.0, 0.0));
+        } else {
+            out.extend(self.spaced_glyphs.iter().map(|(b, x, y)| area(b, *x, *y)));
         }
     }
 }
@@ -1346,7 +1658,6 @@ mod tests {
         Some(fs)
     }
 
-    #[cfg(windows)]
     fn spec<'a>(text: &'a str, font_id: &'a str, size_px: f32, max_width_px: f32) -> TextSpec<'a> {
         TextSpec {
             text,
@@ -1392,6 +1703,26 @@ mod tests {
         assert!(wrap_tolerance(0.0, 0.0) >= 0.0);
     }
 
+    /// Montada em outra thread, a fonte pedida fica pronta e o primeiro texto não lê mais nada.
+    #[test]
+    fn warm_book_crosses_threads_ready() {
+        let book = std::thread::spawn(|| {
+            let mut book = FontBook::new();
+            for p in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "C:\\Windows\\Fonts\\arial.ttf"] {
+                book.register_font_file(Path::new(p));
+            }
+            let name = book.system.db().faces().next().map(|f| f.families[0].0.clone())?;
+            book.warm(&[(&name, 400)], "Aç←");
+            Some((book, name))
+        });
+        let Some((mut book, name)) = book.join().unwrap() else { return };
+        let before = book.system.db().faces().count();
+        assert_eq!(book.resolve_family(&name), Some(name.clone()));
+        let (w, _, lines) = measure_unscaled(&mut book.system, &spec("Aç←", &name, 16.0, 0.0));
+        assert!(w > 0.0 && lines == 1);
+        assert_eq!(book.system.db().faces().count(), before);
+    }
+
     #[test]
     #[cfg(windows)]
     fn word_wrap_never_breaks_inside_a_word() {
@@ -1405,5 +1736,93 @@ mod tests {
         // Entre palavras, quebra.
         let (_, _, lines) = measure_unscaled(&mut fs, &spec("00:06 00:06", "Segoe UI", 120.0, natural * 1.2));
         assert_eq!(lines, 2);
+    }
+
+    #[test]
+    fn pack_keeps_cells_apart_and_inside() {
+        let caps: Vec<(u32, u32)> = (0..200u32).map(|i| (64 + i * 37 % 900, 16 + i * 53 % 300)).chain([(3000, 40)]).collect();
+        let pages = pack(&caps, 2048);
+        let mut seen = vec![0; caps.len()];
+        for page in &pages {
+            for (n, &(i, (x, y))) in page.cells.iter().enumerate() {
+                seen[i] += 1;
+                let (w, h) = caps[i];
+                assert!(x + w <= page.size.0 && y + h <= page.size.1);
+                for &(j, (ox, oy)) in &page.cells[n + 1..] {
+                    let (ow, oh) = caps[j];
+                    assert!(x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y, "{i} sobre {j}");
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n == 1));
+        assert!(pages.iter().any(|p| p.size == (3000, 40) && p.cells.len() == 1));
+    }
+
+    /// Textos desenhados juntos na folha saem iguais, byte a byte, aos desenhados um por vez.
+    #[test]
+    fn sheet_matches_one_by_one() {
+        let Ok(gpu) = crate::gpu::GpuContext::new_headless() else { return };
+        let fonts = [("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVu Sans"), (r"C:\Windows\Fonts\arialbd.ttf", "Arial")];
+        let Some((file, family)) = fonts.into_iter().find(|(f, _)| Path::new(f).is_file()) else { return };
+        let (device, queue) = (gpu.device(), gpu.queue());
+        let render = |together: bool| -> Vec<Vec<u8>> {
+            let mut ts = TextSystem::new(device, queue);
+            ts.register_font_file(Path::new(file));
+            // A segunda volta troca os textos nas mesmas texturas: não pode sobrar nada do anterior.
+            for lap in 0..2 {
+                ts.begin_pass();
+                for i in 0..90usize {
+                    let text = format!("Ágil {} {}", i * 31, &"jogo novo da lista"[..if lap == 0 { 18 } else { i % 18 }]);
+                    let spec = TextSpec {
+                        text: &text,
+                        font_id: family,
+                        size_px: 11.0 + (i % 13) as f32 * 3.5,
+                        weight: 700,
+                        line_spacing: 0.0,
+                        letter_spacing_em: if i % 5 == 0 { 0.08 } else { 0.0 },
+                        align: TextAlignment::Start,
+                        max_width_px: if i % 7 == 0 { 120.0 } else { 0.0 },
+                        stretch: 1.0,
+                        stem_compensation: 0.0,
+                    };
+                    ts.update(device, &i.to_string(), &spec);
+                    if !together {
+                        ts.flush(device, queue);
+                    }
+                }
+                ts.flush(device, queue);
+            }
+            (0..90).map(|i| pixels(device, queue, &ts.slots[&i.to_string()].texture.as_ref().unwrap().texture)).collect()
+        };
+        let (one, all) = (render(false), render(true));
+        assert!(one.iter().all(|t| t.iter().any(|&b| b != 0)), "algum texto saiu vazio");
+        for (i, (a, b)) in one.iter().zip(&all).enumerate() {
+            assert!(a == b, "texto {i} difere");
+        }
+    }
+
+    fn pixels(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+        let (w, h) = (tex.width(), tex.height());
+        let row = round_up(w * 4, 256);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            tex.size(),
+        );
+        queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::Maintain::Wait);
+        let data = buf.slice(..).get_mapped_range();
+        data.chunks(row as usize).flat_map(|r| r[..w as usize * 4].iter().copied()).collect()
     }
 }

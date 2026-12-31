@@ -96,6 +96,19 @@ fn screen() -> Option<(Renderer, nivra::gpu::WindowSurface, comum::Pixels)> {
 
 /// Desenha `f` até as imagens terminarem de carregar.
 fn show(r: &mut Renderer, s: &mut nivra::gpu::WindowSurface, arts: &[PathBuf], f: Frame) {
+    // Todas inteiras antes do primeiro quadro: senão a redução usada depende de qual pedido a thread de
+    // decodificação pegou primeiro, e uma redução e o mip da imagem inteira diferem em alguns níveis.
+    loop {
+        r.begin(SIZE);
+        let mut p = r.back(1.0);
+        let whole = arts.iter().filter(|a| p.image(a).is_some_and(|e| e.tex == (e.w, e.h))).count();
+        r.finish();
+        r.present(s, [0.0, 0.0, 0.0, 1.0]);
+        if whole == arts.len() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     loop {
         draw(r, arts, f);
         r.present(s, [0.0, 0.0, 0.0, 1.0]);
@@ -305,4 +318,64 @@ fn fundo_reduzido_igual_ao_inteiro() {
     assert!(a.chunks(4).any(|p| p[2] > 120), "nada foi desenhado");
     assert!(small * 3 < *big, "a redução não poupou memória");
     assert!(*worst <= 10 && mean < 0.3, "a redução mudou o fundo");
+}
+
+/// Pixels trocados no lugar aparecem no quadro seguinte, mesmo com a cena guardada.
+#[test]
+fn textura_trocada_no_lugar_aparece() {
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let pixels = |v: u8| [v, v, v, 255].repeat(16);
+    let (device, queue) = (r.gpu.device().clone(), r.gpu.queue().clone());
+    let up = r.compositor.uploader(&device);
+    // As cópias são feitas em outra thread, como no uso real.
+    let staged = |v: u8| std::thread::scope(|s| s.spawn(|| up.pixels(4, 4, &pixels(v)).unwrap()).join().unwrap());
+    let mut slot = None;
+    r.compositor.put_pixels(&device, &queue, &mut slot, &staged(40));
+    let id = slot.unwrap();
+    let mut middle = |r: &mut Renderer| {
+        r.begin(SIZE);
+        r.back(1.0).texture(1, id, nivra::Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32), [0.0, 0.0, 1.0, 1.0], 0.0, [1.0; 4]);
+        r.finish();
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        let px = out.lock().unwrap();
+        px[px.len() / 2 + SIZE.0 as usize * 2]
+    };
+    assert_eq!((middle(&mut r), middle(&mut r)), (40, 40));
+    r.compositor.put_pixels(&device, &queue, &mut slot, &staged(200));
+    assert_eq!(slot, Some(id));
+    assert_eq!(middle(&mut r), 200);
+    // De outro tamanho, a textura é refeita.
+    r.compositor.put_pixels(&device, &queue, &mut slot, &up.pixels(2, 8, &pixels(9)).unwrap());
+    assert!(slot.is_some());
+    assert!(up.pixels(3, 4, &pixels(9)).is_none());
+}
+
+/// Com orçamento, uma tela cheia de textos novos sai em vários quadros e termina igual.
+#[test]
+fn letras_divididas_terminam_iguais() {
+    let Some((mut whole, mut sa, pa)) = screen() else { return };
+    let Some((mut parts, mut sb, pb)) = screen() else { return };
+    parts.warm();
+    parts.text.set_budget(Some(std::time::Duration::ZERO));
+    let page = |r: &mut Renderer, s: &mut nivra::gpu::WindowSurface| {
+        r.begin(SIZE);
+        let mut p = r.front(1.0);
+        for i in 0..14 {
+            let (x, y) = ((i % 2) as f32 * 310.0 + 10.0, (i / 2) as f32 * 48.0 + 8.0);
+            p.text(3, &format!("linha{i}"), &format!("Linha número {i} da lista"), FONT, [x, y], [1.0; 4]);
+        }
+        r.finish();
+        r.present(s, [0.0, 0.0, 0.0, 1.0]);
+    };
+    page(&mut whole, &mut sa);
+    assert!(!whole.text.has_pending());
+    let mut frames = 1;
+    page(&mut parts, &mut sb);
+    assert!(parts.text.has_pending(), "não dividiu");
+    while parts.text.has_pending() {
+        page(&mut parts, &mut sb);
+        frames += 1;
+        assert!(frames < 20, "não termina");
+    }
+    assert!(*pa.lock().unwrap() == *pb.lock().unwrap(), "quadro dividido saiu diferente");
 }

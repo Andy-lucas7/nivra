@@ -101,6 +101,7 @@ pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
+    discrete: bool,
     device_lost: Arc<AtomicBool>,
     /// Erro de validação/driver capturado pelo handler (em vez do panic padrão do wgpu).
     uncaptured_error: Arc<AtomicBool>,
@@ -144,7 +145,9 @@ impl GpuContext {
     }
 
     fn with_adapter(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<Self, GpuError> {
-        let adapter_name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let discrete = info.device_type == wgpu::DeviceType::DiscreteGpu;
+        let adapter_name = info.name;
 
         // BC7 (texturas KTX2/UASTC transcodificadas) só se o adapter suportar; o resto é core.
         let required_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
@@ -180,6 +183,7 @@ impl GpuContext {
             device,
             queue,
             adapter_name,
+            discrete,
             device_lost,
             uncaptured_error,
         })
@@ -250,6 +254,11 @@ impl GpuContext {
         &self.adapter_name
     }
 
+    /// Placa dedicada, com memória própria.
+    pub fn is_discrete(&self) -> bool {
+        self.discrete
+    }
+
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
@@ -318,7 +327,29 @@ pub struct WindowSurface {
     pending: Option<wgpu::SurfaceTexture>,
 }
 
+/// O wgpu derruba o processo quando pegar, apresentar ou devolver um quadro falha, e com o device
+/// perdido (driver reiniciado) sempre falha. Ele não devolve o erro, e olhar a flag antes não basta: a
+/// perda pode aparecer dentro do próprio `Present`. O panic sai depois de soltos os locks do wgpu, então
+/// contê-lo aqui não deixa estado pela metade. `None`: o device se foi.
+pub(crate) fn survives<T>(step: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).ok()
+}
+
+impl Drop for WindowSurface {
+    /// O quadro adquirido e não desenhado volta antes de a superfície cair; na ordem contrária o wgpu
+    /// não a acha mais e derruba o app.
+    fn drop(&mut self) {
+        self.release_pending();
+    }
+}
+
 impl WindowSurface {
+    fn release_pending(&mut self) {
+        if let Some(frame) = self.pending.take() {
+            survives(|| drop(frame));
+        }
+    }
+
     fn configure_new(
         gpu: &GpuContext,
         surface: wgpu::Surface<'static>,
@@ -375,7 +406,7 @@ impl WindowSurface {
         // A swapchain não pode ser reconfigurada com um quadro dela vivo. Ele é apresentado, e não
         // descartado: no DX12 o descarte não devolve a vaga da fila, e a espera seguinte travaria.
         if let Some(frame) = self.pending.take() {
-            frame.present();
+            survives(|| frame.present());
         }
         let (w, h) = (self.config.width, self.config.height);
         match &mut self.backend {
@@ -429,10 +460,10 @@ impl WindowSurface {
 
     /// Recria a superfície a partir dos handles (após `SurfaceError::Lost`).
     fn recreate(&mut self, gpu: &GpuContext) -> bool {
+        self.release_pending();
         let SurfaceBackend::Wgpu { surface, handles } = &mut self.backend else {
             return self.reconfigure(gpu);
         };
-        self.pending = None;
         match gpu.raw_surface(handles) {
             Ok(fresh) => {
                 *surface = fresh; // a antiga é solta aqui
@@ -476,7 +507,7 @@ impl WindowSurface {
             return;
         }
         if let SurfaceBackend::Wgpu { surface, .. } = &mut self.backend {
-            self.pending = surface.get_current_texture().ok();
+            self.pending = survives(|| surface.get_current_texture()).and_then(Result::ok);
         }
     }
 
@@ -513,7 +544,14 @@ impl WindowSurface {
             return FrameStatus::Unavailable;
         };
 
-        let frame = match self.pending.take().map_or_else(|| surface.get_current_texture(), Ok) {
+        let taken = match self.pending.take() {
+            Some(frame) => Ok(frame),
+            None => match survives(|| surface.get_current_texture()) {
+                Some(taken) => taken,
+                None => return FrameStatus::DeviceLost,
+            },
+        };
+        let frame = match taken {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated) => {
                 return if self.reconfigure(gpu) {
@@ -548,8 +586,11 @@ impl WindowSurface {
         if frame.suboptimal {
             self.stale = true;
         }
-        frame.present();
-        FrameStatus::Presented
+        if survives(|| frame.present()).is_some() {
+            FrameStatus::Presented
+        } else {
+            FrameStatus::DeviceLost
+        }
     }
     /// Pinta a superfície inteira com `color` (RGBA 0..1) e apresenta.
     pub fn clear(&mut self, gpu: &GpuContext, color: [f32; 4]) -> FrameStatus {

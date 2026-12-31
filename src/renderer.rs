@@ -103,10 +103,7 @@ impl Renderer {
         let (device, queue) = (gpu.device(), gpu.queue());
         let compositor = Compositor2D::new(device, queue, format);
         let glass = GlassRenderer::new(device, format);
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut text = TextSystem::new(device, queue);
-        #[cfg(windows)]
-        text.set_font_resolver(Box::new(crate::system_fonts::resolve_font_files));
+        let text = TextSystem::new(device, queue);
         Self {
             text,
             text_tex: TextTextures::default(),
@@ -126,6 +123,14 @@ impl Renderer {
             compositor,
             gpu,
         }
+    }
+
+    /// Prepara o atlas de letras e compila os shaders que só seriam usados na primeira imagem, no primeiro borrão e em cada
+    /// receita registrada. Chame antes de mostrar a janela: no meio dos primeiros quadros, cada um
+    /// custaria um engasgo.
+    pub fn warm(&mut self) {
+        self.images.warm(&mut self.compositor, self.gpu.device());
+        self.text.warm(self.gpu.device(), self.gpu.queue());
     }
 
     // ───────────────────────── Desenhar ─────────────────────────
