@@ -1,4 +1,6 @@
 //! Imagens: decodificação em thread com limites, redução à saída e upload com mips.
+//! A thread que decodifica também cria a textura e copia os pixels para a GPU: à de desenho sobra
+//! enviar os comandos prontos, juntos, uma vez por quadro ([`ImageCache::submit`]).
 //! Quem desenha pede a textura com `ImageCache::get` a cada quadro e recebe `None` enquanto a
 //! decodificação não terminou. Caminhos de `bake::baked_path` são desenhados na GPU.
 //!
@@ -13,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, Weak};
 
 use crate::bake::{BackdropBlur, Baker, Recipe, SourceImage, BAKED};
-use crate::compositor::{Compositor2D, TextureId};
+use crate::compositor::{Compositor2D, TextureId, Upload};
+use crate::mipgen::MipGenerator;
 
 #[derive(Clone, Copy)]
 pub struct ImageEntry {
@@ -96,13 +99,21 @@ pub fn set_image_waker(waker: ImageWaker) {
     }
 }
 
-/// Pixels RGBA8 pré-multiplicados prontos para upload.
+/// Pixels RGBA8 pré-multiplicados.
 struct DecodedImage {
     /// Tamanho da imagem inteira e a redução que veio.
     full: (u32, u32),
     level: usize,
     size: (u32, u32),
     rgba: Vec<u8>,
+}
+
+/// Imagem decodificada e já copiada para a GPU, à espera do envio.
+struct ReadyImage {
+    full: (u32, u32),
+    level: usize,
+    size: (u32, u32),
+    upload: Upload,
 }
 
 /// Uma redução na GPU.
@@ -151,20 +162,23 @@ pub struct ImageCache {
     viewport: (u32, u32),
     /// Envios à GPU feitos no quadro atual (o limite evita um quadro longo ao abrir a biblioteca).
     uploads: u32,
-    upload_ms: f32,
+    upload_bytes: u64,
+    /// Comandos das imagens que entraram neste quadro, à espera de [`ImageCache::submit`].
+    commands: Vec<wgpu::CommandBuffer>,
     /// Sobrou imagem pronta esperando a vez de subir: pede outro quadro.
     backlog: bool,
     baker: Option<Baker>,
     recipes: HashMap<&'static str, Box<dyn Recipe>>,
 }
 
-/// Envios à GPU por quadro e tempo máximo gasto neles: o resto fica para o quadro seguinte.
+/// Envios à GPU por quadro, e bytes a partir dos quais nenhum outro entra: a cópia e os mips dividem
+/// a GPU com o quadro. O resto fica para o seguinte.
 const UPLOADS_PER_FRAME: u32 = 3;
-const UPLOAD_MS_PER_FRAME: f32 = 4.0;
+const UPLOAD_BYTES_PER_FRAME: u64 = 6 << 20;
 
 /// Imagem na fila, decodificando ou pronta esperando a vez de subir para a GPU.
 struct Pending {
-    rx: mpsc::Receiver<Option<DecodedImage>>,
+    rx: mpsc::Receiver<Option<ReadyImage>>,
     /// Último pedido dela (`ImageCache::tick`).
     asked: u64,
     /// Enquanto existir, ainda há quem queira a imagem: a fila pula os trabalhos sem dono.
@@ -174,11 +188,16 @@ struct Pending {
 
 /// Tamanhos pedidos para uma imagem ainda na fila: a mesma arte costuma aparecer em mais de um
 /// lugar do mesmo quadro, e assim o arquivo é decodificado uma vez só, para o maior deles.
-struct Needs(std::sync::Mutex<Vec<Need>>);
+struct Needs {
+    all: std::sync::Mutex<Vec<Need>>,
+    /// Alguém já quer desenhá-la. Sem isso é só adiantamento ([`ImageCache::prefetch`]), que espera
+    /// as imagens da tela.
+    on_screen: AtomicBool,
+}
 
 impl Needs {
     fn add(&self, need: Need) {
-        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
         if !all.contains(&need) {
             // Uma animação pede um tamanho novo por quadro: basta o último.
             if all.len() >= 8 {
@@ -189,7 +208,7 @@ impl Needs {
     }
 
     fn level(&self, size: (u32, u32)) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| n.level(size)).min().unwrap_or(0)
+        self.all.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|n| n.level(size)).min().unwrap_or(0)
     }
 }
 
@@ -198,14 +217,30 @@ struct Job {
     max_dim: u32,
     viewport: (u32, u32),
     needs: Arc<Needs>,
-    tx: mpsc::Sender<Option<DecodedImage>>,
+    tx: mpsc::Sender<Option<ReadyImage>>,
+    device: wgpu::Device,
+    /// Não é usada: gravar comandos com a fila já solta (janela fechada no meio) é pânico no wgpu.
+    _queue: wgpu::Queue,
+    mipgen: Arc<MipGenerator>,
     done: Arc<AtomicBool>,
     owner: Weak<()>,
 }
 
+impl Job {
+    fn run(&self) -> Option<ReadyImage> {
+        let img = ImageCache::decode(&self.path, self.max_dim, self.viewport, &self.needs)?;
+        // Quem pediu pode ter desistido durante a decodificação.
+        if self.owner.strong_count() == 0 {
+            return None;
+        }
+        let upload = Upload::prepare(&self.device, &self.mipgen, img.size.0, img.size.1, &img.rgba)?;
+        Some(ReadyImage { full: img.full, level: img.level, size: img.size, upload })
+    }
+}
+
 /// Fila de decodificação com poucas threads fixas. Antes cada imagem abria uma thread: uma
 /// biblioteca grande lançava dezenas de decodificações juntas, disputava a CPU com o loop de
-/// render e esgotava a RAM. O último pedido sai primeiro (é o que está na tela agora).
+/// render e esgotava a RAM. O que está na tela sai primeiro.
 struct Pool {
     queue: std::sync::Mutex<Vec<Job>>,
     ready: std::sync::Condvar,
@@ -222,8 +257,10 @@ fn pool() -> &'static Arc<Pool> {
                 let job = {
                     let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        if let Some(j) = q.pop() {
-                            break j;
+                        // Primeiro o que está na tela; dentro de cada grupo, o último pedido.
+                        let next = q.iter().rposition(|j| j.needs.on_screen.load(Ordering::Relaxed)).or(q.len().checked_sub(1));
+                        if let Some(i) = next {
+                            break q.remove(i);
                         }
                         q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
@@ -231,8 +268,9 @@ fn pool() -> &'static Arc<Pool> {
                 if job.owner.strong_count() == 0 {
                     continue;
                 }
-                let decoded = ImageCache::decode(&job.path, job.max_dim, job.viewport, &job.needs);
-                let delivered = job.tx.send(decoded).is_ok();
+                // Um pânico (decoder, device perdido) custa a imagem, não a thread.
+                let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).unwrap_or_default();
+                let delivered = job.tx.send(ready).is_ok();
                 job.done.store(true, Ordering::Release);
                 if delivered {
                     if let Some(wake) = IMAGE_WAKER.get() {
@@ -292,6 +330,26 @@ impl ImageCache {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<ImageEntry> {
+        self.request(path, need, true, viewport, compositor, device, queue)
+    }
+
+    /// Carrega antes o que está para aparecer (as próximas capas da lista), no tempo que sobrar das
+    /// imagens da tela. Chame a cada quadro enquanto fizer sentido, depois de desenhar.
+    pub fn prefetch(&mut self, path: &Path, need: Need, viewport: (u32, u32), compositor: &mut Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.request(path, need, false, viewport, compositor, device, queue);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request(
+        &mut self,
+        path: &Path,
+        need: Need,
+        on_screen: bool,
+        viewport: (u32, u32),
+        compositor: &mut Compositor2D,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<ImageEntry> {
         let key = path.to_string_lossy();
         self.viewport = viewport;
         self.tick += 1;
@@ -315,34 +373,37 @@ impl ImageCache {
         let key = key.into_owned();
         if let Some(spec) = key.strip_prefix(BAKED) {
             let spec = spec.to_string();
-            return self.bake(key, &spec, viewport, compositor, device, queue);
+            return self.bake(key, &spec, on_screen, viewport, compositor, device, queue);
         }
+        let full = self.frame_full();
         let Some(wait) = self.pending.get_mut(&key) else {
-            self.spawn_decode(path, key, compositor.max_texture_dim(), viewport, need);
+            self.spawn_decode(path, key, compositor, device, queue, viewport, need, on_screen);
             return shown;
         };
         wait.asked = tick;
         wait.needs.add(need);
-        if self.uploads >= UPLOADS_PER_FRAME || self.upload_ms >= UPLOAD_MS_PER_FRAME {
+        if on_screen {
+            wait.needs.on_screen.store(true, Ordering::Relaxed);
+        }
+        if full {
             // Já subiu o bastante neste quadro: a imagem pronta espera o próximo.
             self.backlog = true;
             return shown;
         }
-        let decoded = match wait.rx.try_recv() {
-            Ok(decoded) => decoded,
+        let ready = match wait.rx.try_recv() {
+            Ok(ready) => ready,
             Err(mpsc::TryRecvError::Empty) => return shown,
-            // Thread caiu (pânico no decoder): trata como falha.
+            // Ninguém mais vai entregar: trata como falha.
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
         self.pending.remove(&key);
-        let t0 = std::time::Instant::now();
-        let loaded = decoded.and_then(|img| {
-            compositor
-                .create_texture_rgba_mipped(device, queue, img.size.0, img.size.1, &img.rgba)
-                .map(|id| (img.full, img.level, Loaded { id, size: img.size, used: tick }))
+        let loaded = ready.map(|img| {
+            self.commands.push(img.upload.commands);
+            let l = Loaded { id: compositor.adopt_texture(device, img.upload.texture), size: img.size, used: tick };
+            self.uploads += 1;
+            self.upload_bytes += l.bytes();
+            (img.full, img.level, l)
         });
-        self.uploads += 1;
-        self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
         match loaded {
             Some((full, level, l)) => Some(self.keep(key, full, level, l, compositor)),
             None => {
@@ -366,6 +427,19 @@ impl ImageCache {
         entry
     }
 
+    /// Já entrou o bastante neste quadro.
+    fn frame_full(&self) -> bool {
+        self.uploads >= UPLOADS_PER_FRAME || self.upload_bytes >= UPLOAD_BYTES_PER_FRAME
+    }
+
+    /// Envia as imagens que entraram desde a última chamada. Antes de enviar o quadro que as desenha:
+    /// o [`crate::Renderer`] já faz isso.
+    pub fn submit(&mut self, queue: &wgpu::Queue) {
+        if !self.commands.is_empty() {
+            queue.submit(self.commands.drain(..));
+        }
+    }
+
     /// Ensina a desenhar os caminhos `baked_path(kind, ..)`.
     pub fn register_recipe(&mut self, kind: &'static str, recipe: Box<dyn Recipe>) {
         self.recipes.insert(kind, recipe);
@@ -373,7 +447,7 @@ impl ImageCache {
 
     /// Desenha uma imagem assada (a fonte dela decodifica como qualquer outra).
     #[allow(clippy::too_many_arguments)]
-    fn bake(&mut self, key: String, spec: &str, viewport: (u32, u32), compositor: &mut Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ImageEntry> {
+    fn bake(&mut self, key: String, spec: &str, on_screen: bool, viewport: (u32, u32), compositor: &mut Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<ImageEntry> {
         let (kind, args) = spec.split_once('|')?;
         let Some(recipe) = self.recipes.get(kind) else {
             eprintln!("[nivra] receita de imagem desconhecida: {kind}");
@@ -382,7 +456,7 @@ impl ImageCache {
         };
         let mut source = None;
         if let Some(want) = recipe.source(args) {
-            match self.get_for(&want.path, want.need, viewport, compositor, device, queue) {
+            match self.request(&want.path, want.need, on_screen, viewport, compositor, device, queue) {
                 Some(e) => source = compositor.texture_view(e.id).map(|v| SourceImage { view: v.clone(), width: e.w, height: e.h }),
                 None => {
                     if !self.failed.contains(&*want.path.to_string_lossy()) {
@@ -395,11 +469,13 @@ impl ImageCache {
                 }
             }
         }
-        if self.uploads >= UPLOADS_PER_FRAME || self.upload_ms >= UPLOAD_MS_PER_FRAME {
+        if self.frame_full() {
             self.backlog = true;
             return None;
         }
         self.uploads += 1;
+        // A fonte pode ter entrado neste mesmo quadro.
+        self.submit(queue);
         let baker = self.baker.get_or_insert_with(|| Baker::new(device));
         let recipe = self.recipes.get_mut(kind)?;
         let Some((id, w, h)) = baker.bake(recipe.as_mut(), args, source.as_ref(), compositor, device, queue) else {
@@ -449,17 +525,21 @@ impl ImageCache {
         }
     }
 
-    fn spawn_decode(&mut self, path: &Path, key: String, max_dim: u32, viewport: (u32, u32), need: Need) {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_decode(&mut self, path: &Path, key: String, compositor: &mut Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue, viewport: (u32, u32), need: Need, on_screen: bool) {
         let (tx, rx) = mpsc::channel();
         let pool = pool();
         let owner = Arc::new(());
-        let needs = Arc::new(Needs(std::sync::Mutex::new(vec![need])));
+        let needs = Arc::new(Needs { all: std::sync::Mutex::new(vec![need]), on_screen: AtomicBool::new(on_screen) });
         pool.queue.lock().unwrap_or_else(|e| e.into_inner()).push(Job {
             path: path.to_path_buf(),
-            max_dim,
+            max_dim: compositor.max_texture_dim(),
             viewport,
             needs: Arc::clone(&needs),
             tx,
+            device: device.clone(),
+            _queue: queue.clone(),
+            mipgen: compositor.mip_generator(device),
             done: Arc::clone(&self.completed),
             owner: Arc::downgrade(&owner),
         });
@@ -480,7 +560,7 @@ impl ImageCache {
     pub fn begin_frame(&mut self) {
         self.drop_stale();
         self.uploads = 0;
-        self.upload_ms = 0.0;
+        self.upload_bytes = 0;
     }
 
     /// Decodifica com limites (sem "bomba" de descompressão), reduz ao necessário para cobrir a
@@ -541,6 +621,7 @@ impl ImageCache {
             compositor.release_texture(l.id);
         }
         self.bytes = 0;
+        self.commands.clear();
         self.failed.clear();
         // Threads em curso terminam sozinhas (o envio falha com o receptor descartado).
         self.pending.clear();

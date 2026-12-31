@@ -225,8 +225,9 @@ pub struct TextSystem {
     font_system: FontSystem,
     swash: SwashCache,
     atlas: TextAtlas,
-    viewport: Viewport,
-    renderer: TextRenderer,
+    cache: Cache,
+    /// Reaproveitados a cada `flush`; crescem até o maior número de textos novos num quadro.
+    passes: Vec<RasterPass>,
     /// `font_id` → nome real da família no banco (`None` = usar a sans-serif genérica).
     families: HashMap<String, Option<String>>,
     /// `font_id` → família do arquivo de fonte do projeto (`TextContent::font_path`). Sobrevive a
@@ -256,17 +257,15 @@ impl TextSystem {
         let font_system =
             FontSystem::new_with_locale_and_db(TEXT_ATLAS_LOCALE.to_string(), fontdb::Database::new());
         let cache = Cache::new(device);
-        let viewport = Viewport::new(device, &cache);
         // `Web`: valores já na codificação da tela, em textura linear (sem conversão de gama).
-        let mut atlas =
+        let atlas =
             TextAtlas::with_color_mode(device, queue, &cache, TEXT_TEXTURE_FORMAT, ColorMode::Web);
-        let renderer = TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
         Self {
             font_system,
             swash: SwashCache::new(),
             atlas,
-            viewport,
-            renderer,
+            cache,
+            passes: Vec::new(),
             families: HashMap::new(),
             aliases: HashMap::new(),
             font_generation: 0,
@@ -718,10 +717,14 @@ impl TextSystem {
         self.slots.values().any(|s| s.needs_raster)
     }
 
-    /// Rasteriza os slots alterados. Um submit por slot: `prepare` regrava o vertex buffer e o
-    /// uniform de viewport compartilhados, e a ordem queue-write → submit garante que cada passe
-    /// veja os seus dados. Roda só quando o texto mudou (tipicamente 1× por minuto/segundo).
+    /// Rasteriza os slots alterados, todos num envio só à GPU: uma página nova chega com dezenas de
+    /// textos no mesmo quadro, e um envio por texto custava vários quadros de tempo. Cada passe tem o
+    /// seu viewport e os seus vértices ([`RasterPass`]), porque as escritas da fila valem para o envio
+    /// inteiro.
     pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut encoder: Option<wgpu::CommandEncoder> = None;
+        // Passes já gravados em `encoder`.
+        let mut used = 0;
         let mut any = false;
         for slot in self.slots.values_mut() {
             if !slot.needs_raster {
@@ -757,105 +760,110 @@ impl TextSystem {
                 // Sem contornos (fonte bitmap/emoji): cai no raster comum abaixo.
             }
 
-            self.viewport.update(
-                queue,
-                Resolution {
-                    width: tex.cap.0,
-                    height: tex.cap.1,
-                },
-            );
-
-            let bounds = TextBounds {
-                left: 0,
-                top: 0,
-                right: i32::try_from(tex.cap.0).unwrap_or(i32::MAX),
-                bottom: i32::try_from(tex.cap.1).unwrap_or(i32::MAX),
-            };
+            if used == MAX_RASTER_PASSES {
+                submit(&mut encoder, queue);
+                used = 0;
+            }
             let mut prepared = false;
             for attempt in 0..2 {
-                let result = if slot.spaced_glyphs.is_empty() {
-                    let area = TextArea {
-                        buffer: &slot.buffer,
-                        left: slot.pad as f32,
-                        top: slot.pad as f32,
-                        scale: 1.0,
-                        bounds,
-                        default_color: Color::rgb(255, 255, 255),
-                        custom_glyphs: &[],
-                    };
-                    self.renderer.prepare(
-                        device,
-                        queue,
-                        &mut self.font_system,
-                        &mut self.atlas,
-                        &self.viewport,
-                        [area],
-                        &mut self.swash,
-                    )
-                } else {
-                    let areas: Vec<TextArea<'_>> = slot
-                        .spaced_glyphs
-                        .iter()
-                        .map(|(buf, gx, gy)| TextArea {
-                            buffer: buf,
-                            left: slot.pad as f32 + *gx,
-                            top: slot.pad as f32 + *gy,
-                            scale: 1.0,
-                            bounds,
-                            default_color: Color::rgb(255, 255, 255),
-                            custom_glyphs: &[],
-                        })
-                        .collect();
-                    self.renderer.prepare(
-                        device,
-                        queue,
-                        &mut self.font_system,
-                        &mut self.atlas,
-                        &self.viewport,
-                        areas,
-                        &mut self.swash,
-                    )
+                if used == self.passes.len() {
+                    self.passes.push(RasterPass::new(device, &self.cache, &mut self.atlas));
+                }
+                let pass = &mut self.passes[used];
+                pass.viewport.update(queue, Resolution { width: tex.cap.0, height: tex.cap.1 });
+                let area = |buffer, x: f32, y: f32| TextArea {
+                    buffer,
+                    left: slot.pad as f32 + x,
+                    top: slot.pad as f32 + y,
+                    scale: 1.0,
+                    bounds: TextBounds {
+                        left: 0,
+                        top: 0,
+                        right: i32::try_from(tex.cap.0).unwrap_or(i32::MAX),
+                        bottom: i32::try_from(tex.cap.1).unwrap_or(i32::MAX),
+                    },
+                    default_color: Color::rgb(255, 255, 255),
+                    custom_glyphs: &[],
                 };
+                let whole = slot.spaced_glyphs.is_empty().then(|| area(&slot.buffer, 0.0, 0.0));
+                let spaced = slot.spaced_glyphs.iter().map(|(buffer, x, y)| area(buffer, *x, *y));
+                let result = pass.renderer.prepare(
+                    device,
+                    queue,
+                    &mut self.font_system,
+                    &mut self.atlas,
+                    &pass.viewport,
+                    whole.into_iter().chain(spaced),
+                    &mut self.swash,
+                );
                 if result.is_ok() {
                     prepared = true;
                     break;
                 }
                 if attempt == 0 {
-                    self.atlas.trim(); // atlas cheio: libera glifos não usados e tenta de novo
+                    // Atlas cheio: libera glifos não usados e tenta de novo. Os passes já gravados
+                    // leem o atlas como está agora, então vão antes.
+                    submit(&mut encoder, queue);
+                    used = 0;
+                    self.atlas.trim();
                 }
             }
 
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("nivra_text_raster"),
+            let encoder = encoder.get_or_insert_with(|| {
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_text_raster") })
             });
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("nivra_text_raster_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &tex.view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                if prepared {
-                    // Erro de render (glifo removido do atlas): fica a textura transparente até a
-                    // próxima mudança de texto.
-                    let _ = self.renderer.render(&self.atlas, &self.viewport, &mut pass);
-                }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nivra_text_raster_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &tex.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if prepared {
+                // Erro de render (glifo removido do atlas): fica a textura transparente até a
+                // próxima mudança de texto.
+                let raster = &self.passes[used];
+                let _ = raster.renderer.render(&self.atlas, &raster.viewport, &mut pass);
+                used += 1;
             }
-            queue.submit(std::iter::once(encoder.finish()));
         }
+        submit(&mut encoder, queue);
         if any {
             self.atlas.trim();
             // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
             self.swash = SwashCache::new();
         }
+    }
+}
+
+/// Passes de texto num envio: um a mais que isso vai no envio seguinte.
+const MAX_RASTER_PASSES: usize = 128;
+
+/// O que um passe de texto grava na fila e, por isso, não pode dividir com outro do mesmo envio.
+struct RasterPass {
+    viewport: Viewport,
+    renderer: TextRenderer,
+}
+
+impl RasterPass {
+    fn new(device: &wgpu::Device, cache: &Cache, atlas: &mut TextAtlas) -> Self {
+        Self {
+            viewport: Viewport::new(device, cache),
+            renderer: TextRenderer::new(atlas, device, wgpu::MultisampleState::default(), None),
+        }
+    }
+}
+
+fn submit(encoder: &mut Option<wgpu::CommandEncoder>, queue: &wgpu::Queue) {
+    if let Some(e) = encoder.take() {
+        queue.submit(std::iter::once(e.finish()));
     }
 }
 

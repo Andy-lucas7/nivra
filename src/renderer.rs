@@ -249,6 +249,7 @@ impl Renderer {
         };
         // A cena entra na frente como um quad de tela cheia, por baixo de tudo.
         full(scene, &mut self.front);
+        self.images.submit(self.gpu.queue());
         self.text.flush(self.gpu.device(), self.gpu.queue());
         let back_changed = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
         self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
@@ -338,6 +339,7 @@ impl Renderer {
     /// Fecha e apresenta um canvas à parte (sem vidro).
     pub fn present_canvas(&mut self, canvas: &mut Canvas, surface: &mut WindowSurface, clear: [f32; 4]) -> FrameStatus {
         let (device, queue) = (self.gpu.device(), self.gpu.queue());
+        self.images.submit(queue);
         self.text.flush(device, queue);
         canvas.flush(&self.compositor, device, queue);
         surface.render_with(&self.gpu, |encoder, view| self.compositor.render(encoder, view, clear, canvas))
