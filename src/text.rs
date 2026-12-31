@@ -25,6 +25,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use cosmic_text::{
     fontdb, Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
@@ -211,6 +212,8 @@ struct TextSlot {
     texture: Option<SlotTexture>,
     tex_gen: u64,
     needs_raster: bool,
+    /// A textura atual já teve um texto desenhado.
+    painted: bool,
     used_serial: u64,
     /// Alongamento aplicado (>1 = textura vinda do `GlyphStretcher`).
     stretch: f32,
@@ -257,6 +260,7 @@ pub struct TextSystem {
     /// Folha em que os textos novos são desenhados juntos, e a última passada que a usou.
     sheet: Option<wgpu::Texture>,
     sheet_serial: u64,
+    budget: Option<Duration>,
     max_texture_dim: u32,
 }
 
@@ -518,8 +522,16 @@ impl TextSystem {
             serial: 0,
             sheet: None,
             sheet_serial: 0,
+            budget: None,
             max_texture_dim: device.limits().max_texture_dimension_2d,
         }
+    }
+
+    /// Tempo de CPU por quadro para desenhar letras. `None` (o normal) desenha tudo de uma vez. Com um
+    /// valor, peça outro quadro enquanto [`TextSystem::has_pending`]: um texto novo que não coube aparece
+    /// num dos próximos, e a tela não perde quadro.
+    pub fn set_budget(&mut self, budget: Option<Duration>) {
+        self.budget = budget;
     }
 
     /// Instala o rasterizador usado quando `TextSpec::stretch` passa de 1.
@@ -641,6 +653,7 @@ impl TextSystem {
                     texture: None,
                     tex_gen: 0,
                     needs_raster: false,
+                    painted: false,
                     used_serial: serial,
                     stretch: 1.0,
                     stem_comp: 1.0,
@@ -778,6 +791,7 @@ impl TextSystem {
             });
             self.last_tex_gen += 1;
             slot.tex_gen = self.last_tex_gen;
+            slot.painted = false;
         }
 
         let cap = slot.texture.as_ref().map_or((need_w, need_h), |t| t.cap);
@@ -811,44 +825,16 @@ impl TextSystem {
 
     /// Rasteriza os slots alterados. Vários de uma vez são desenhados juntos numa folha e copiados
     /// para as texturas deles: um `prepare`, um passe e um submit por folha, em vez de um por texto.
+    ///
+    /// Com um orçamento (ver [`TextSystem::set_budget`]), o que passa dele fica para os próximos quadros:
+    /// primeiro os textos que mudaram e já estavam na tela, depois os novos, na ordem em que foram pedidos.
     pub fn flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let mut pending: Vec<&mut TextSlot> = Vec::new();
-        for slot in self.slots.values_mut() {
-            if !std::mem::take(&mut slot.needs_raster) {
-                continue;
-            }
-            let Some(tex) = slot.texture.as_ref() else {
-                continue;
-            };
-            self.rasters += 1;
-            // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon.
-            if slot.stretch > 1.004 {
-                if let Some(raster) = stretch_slot(self.stretcher.as_deref_mut(), &mut self.fonts.system, slot, tex.cap) {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &tex.texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &raster.rgba,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(raster.width * 4),
-                            rows_per_image: Some(raster.height),
-                        },
-                        wgpu::Extent3d { width: raster.width, height: raster.height, depth_or_array_layers: 1 },
-                    );
-                    continue;
-                }
-                // Sem contornos (fonte bitmap/emoji): cai no raster comum abaixo.
-            }
-            pending.push(slot);
-        }
+        let mut pending: Vec<&mut TextSlot> = self.slots.values_mut().filter(|s| s.needs_raster && s.texture.is_some()).collect();
         if pending.is_empty() {
             return;
         }
-
+        pending.sort_unstable_by_key(|s| (!s.painted, s.tex_gen));
+        let began = Instant::now();
         let mut pen = Pen {
             device,
             queue,
@@ -858,46 +844,59 @@ impl TextSystem {
             viewport: &mut self.viewport,
             renderer: &mut self.renderer,
         };
-        let caps: Vec<(u32, u32)> = pending.iter().map(|s| s.texture.as_ref().map_or((0, 0), |t| t.cap)).collect();
-        for page in pack(&caps, SHEET_SIDE.min(self.max_texture_dim)) {
-            // Sozinho na folha (um relógio que virou, um texto enorme): direto na textura dele.
-            if let [(i, _)] = page.cells[..] {
-                pen.alone(pending[i]);
-                continue;
-            }
-            if self.sheet.as_ref().is_none_or(|t| t.width() < page.size.0 || t.height() < page.size.1) {
-                let old = self.sheet.as_ref().map_or((0, 0), |t| (t.width(), t.height()));
-                self.sheet = Some(device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("nivra_text_sheet"),
-                    size: wgpu::Extent3d {
-                        width: page.size.0.max(old.0),
-                        height: page.size.1.max(old.1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: TEXT_TEXTURE_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                }));
-            }
-            self.sheet_serial = self.serial;
-            let Some(sheet) = self.sheet.as_ref() else { continue };
-            if !pen.together(sheet, &page, &pending) {
-                // Os glifos da folha não couberam juntos no atlas: um texto por vez cabe.
-                for &(i, _) in &page.cells {
-                    pen.alone(pending[i]);
+        let mut rest = &mut pending[..];
+        while !rest.is_empty() {
+            let count = match self.budget {
+                None => rest.len(),
+                Some(_) => batch(rest.iter().map(|s| (s.painted, s.key.text.len()))),
+            };
+            let (now, later) = std::mem::take(&mut rest).split_at_mut(count);
+            rest = later;
+            let mut common = Vec::with_capacity(now.len());
+            for slot in now {
+                slot.needs_raster = false;
+                slot.painted = true;
+                self.rasters += 1;
+                // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon. Sem contornos
+                // (fonte bitmap/emoji), cai no raster comum.
+                if slot.stretch <= 1.004 || !pen.stretched(slot, self.stretcher.as_deref_mut()) {
+                    common.push(&**slot);
                 }
+            }
+            if !common.is_empty() {
+                self.sheet_serial = self.serial;
+                pen.batch(&common, &mut self.sheet, SHEET_SIDE.min(self.max_texture_dim));
+            }
+            if self.budget.is_some_and(|b| began.elapsed() >= b) {
+                break;
             }
         }
         self.atlas.trim();
         // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
-        self.swash = SwashCache::new();
+        if !self.slots.values().any(|s| s.needs_raster) {
+            self.swash = SwashCache::new();
+        }
     }
 }
 
 // ───────────────────────── Raster ─────────────────────────
+
+/// Letras rasterizadas de uma vez quando há orçamento: o relógio só é olhado entre um lote e outro.
+const BATCH_LETTERS: usize = 60;
+
+/// Quantos textos de uma fila `(já estava na tela, letras)` entram no próximo lote. Os que já estavam na
+/// tela saem todos juntos: a caixa deles já é a do texto novo.
+fn batch(queue: impl Iterator<Item = (bool, usize)>) -> usize {
+    let (mut count, mut letters) = (0, 0);
+    for (painted, len) in queue {
+        letters += len;
+        if count > 0 && !painted && letters > BATCH_LETTERS {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
 
 /// Lado máximo da folha em que os textos novos são desenhados juntos.
 const SHEET_SIDE: u32 = 2048;
@@ -953,6 +952,59 @@ struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    /// Alongado: contornos vetoriais direto na textura. `false` = a fonte não tem contornos.
+    fn stretched(&mut self, slot: &TextSlot, stretcher: Option<&mut (dyn GlyphStretcher + 'static)>) -> bool {
+        let Some(tex) = slot.texture.as_ref() else { return true };
+        let Some(raster) = stretch_slot(stretcher, self.fonts, slot, tex.cap) else { return false };
+        self.queue.write_texture(
+            tex.texture.as_image_copy(),
+            &raster.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(raster.width * 4),
+                rows_per_image: Some(raster.height),
+            },
+            wgpu::Extent3d { width: raster.width, height: raster.height, depth_or_array_layers: 1 },
+        );
+        true
+    }
+
+    /// Os textos de um lote, em folhas.
+    fn batch(&mut self, slots: &[&TextSlot], sheet: &mut Option<wgpu::Texture>, side: u32) {
+        let caps: Vec<(u32, u32)> = slots.iter().map(|s| s.texture.as_ref().map_or((0, 0), |t| t.cap)).collect();
+        for page in pack(&caps, side) {
+            // Sozinho na folha (um relógio que virou, um texto enorme): direto na textura dele.
+            if let [(i, _)] = page.cells[..] {
+                self.alone(slots[i]);
+                continue;
+            }
+            if sheet.as_ref().is_none_or(|t| t.width() < page.size.0 || t.height() < page.size.1) {
+                let old = sheet.as_ref().map_or((0, 0), |t| (t.width(), t.height()));
+                *sheet = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("nivra_text_sheet"),
+                    size: wgpu::Extent3d {
+                        width: page.size.0.max(old.0),
+                        height: page.size.1.max(old.1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: TEXT_TEXTURE_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                }));
+            }
+            let Some(sheet) = sheet.as_ref() else { continue };
+            if !self.together(sheet, &page, slots) {
+                // Os glifos da folha não couberam juntos no atlas: um texto por vez cabe.
+                for &(i, _) in &page.cells {
+                    self.alone(slots[i]);
+                }
+            }
+        }
+    }
+
     fn prepare<'t>(&mut self, size: (u32, u32), areas: impl Fn() -> Vec<TextArea<'t>>) -> bool {
         self.viewport.update(self.queue, Resolution { width: size.0, height: size.1 });
         for attempt in 0..2 {
@@ -1005,7 +1057,7 @@ impl Pen<'_> {
 
     /// Os textos de uma folha, desenhados juntos e copiados cada um para a sua textura. `false` =
     /// nada foi enviado.
-    fn together(&mut self, sheet: &wgpu::Texture, page: &Page, slots: &[&mut TextSlot]) -> bool {
+    fn together(&mut self, sheet: &wgpu::Texture, page: &Page, slots: &[&TextSlot]) -> bool {
         let ready = self.prepare((sheet.width(), sheet.height()), || {
             let mut areas = Vec::new();
             for &(i, at) in &page.cells {

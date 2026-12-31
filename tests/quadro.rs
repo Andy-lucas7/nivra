@@ -327,3 +327,32 @@ fn textura_trocada_no_lugar_aparece() {
     assert_eq!(middle(&mut r), 200);
     assert!(!r.compositor.update_texture_rgba(&queue, id, 2, 8, &pixels(9)));
 }
+
+/// Com orçamento, uma tela cheia de textos novos sai em vários quadros e termina igual.
+#[test]
+fn letras_divididas_terminam_iguais() {
+    let Some((mut whole, mut sa, pa)) = screen() else { return };
+    let Some((mut parts, mut sb, pb)) = screen() else { return };
+    parts.text.set_budget(Some(std::time::Duration::ZERO));
+    let page = |r: &mut Renderer, s: &mut nivra::gpu::WindowSurface| {
+        r.begin(SIZE);
+        let mut p = r.front(1.0);
+        for i in 0..14 {
+            let (x, y) = ((i % 2) as f32 * 310.0 + 10.0, (i / 2) as f32 * 48.0 + 8.0);
+            p.text(3, &format!("linha{i}"), &format!("Linha número {i} da lista"), FONT, [x, y], [1.0; 4]);
+        }
+        r.finish();
+        r.present(s, [0.0, 0.0, 0.0, 1.0]);
+    };
+    page(&mut whole, &mut sa);
+    assert!(!whole.text.has_pending());
+    let mut frames = 1;
+    page(&mut parts, &mut sb);
+    assert!(parts.text.has_pending(), "não dividiu");
+    while parts.text.has_pending() {
+        page(&mut parts, &mut sb);
+        frames += 1;
+        assert!(frames < 20, "não termina");
+    }
+    assert!(*pa.lock().unwrap() == *pb.lock().unwrap(), "quadro dividido saiu diferente");
+}
