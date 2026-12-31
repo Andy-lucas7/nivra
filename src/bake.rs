@@ -84,6 +84,8 @@ pub struct BakeRun<'a> {
     baker: &'a Baker,
     device: &'a wgpu::Device,
     encoder: wgpu::CommandEncoder,
+    /// Texturas do caminho: soltas fora do quadro, depois que a GPU acabar.
+    used: Vec<wgpu::TextureView>,
 }
 
 impl BakeRun<'_> {
@@ -163,6 +165,7 @@ impl BakeRun<'_> {
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.used.push(view.clone());
         view
     }
 
@@ -170,6 +173,12 @@ impl BakeRun<'_> {
     pub fn copy(&mut self, src: &wgpu::TextureView, uv: [f32; 4], brightness: f32, size: (u32, u32)) -> wgpu::TextureView {
         let p = Params { a: uv, b: [brightness, 0.0, 0.0, 0.0], ..Params::default() };
         self.pass(&self.baker.copy, src, src, p, size)
+    }
+
+    fn finish(self, queue: &wgpu::Queue, view: wgpu::TextureView, size: (u32, u32)) -> Baked {
+        queue.submit([self.encoder.finish()]);
+        crate::images::release_after(queue, self.used);
+        Baked { view, size }
     }
 
     /// Desfoque gaussiano separável; `sigma` em px de `size`.
@@ -237,7 +246,7 @@ impl Baker {
     }
 
     fn run<'a>(&'a self, device: &'a wgpu::Device) -> BakeRun<'a> {
-        BakeRun { baker: self, device, encoder: device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_bake") }) }
+        BakeRun { baker: self, device, encoder: device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_bake") }), used: Vec::new() }
     }
 
     pub(crate) fn warm<'r>(&self, recipes: impl Iterator<Item = &'r Arc<Mutex<Box<dyn Recipe>>>>, device: &wgpu::Device) {
@@ -247,11 +256,11 @@ impl Baker {
         }
     }
 
-    /// Grava o desenho da receita, em qualquer thread: falta [`Baked::submit`].
-    pub(crate) fn record(&self, recipe: &mut dyn Recipe, args: &str, source: Option<&SourceImage>, device: &wgpu::Device) -> Option<Baked> {
+    /// Desenha a receita, em qualquer thread.
+    pub(crate) fn bake(&self, recipe: &mut dyn Recipe, args: &str, source: Option<&SourceImage>, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Baked> {
         let mut run = self.run(device);
         let (view, size) = recipe.draw(&mut run, args, source)?;
-        Some(Baked { commands: run.encoder.finish(), view, size })
+        Some(run.finish(queue, view, size))
     }
 
     /// Captura de tela reduzida, desfocada e escurecida.
@@ -262,20 +271,18 @@ impl Baker {
         let mut run = self.run(device);
         let small = run.copy(compositor.texture_view(src)?, [0.0, 0.0, 1.0, 1.0], look.brightness, size);
         let out = run.blur(&small, look.sigma, size);
-        Some(Baked { commands: run.encoder.finish(), view: out, size }.submit(compositor, device, queue))
+        Some(run.finish(queue, out, size).adopt(compositor, device))
     }
 }
 
-/// Uma imagem assada com os comandos gravados, faltando só o envio.
+/// Uma imagem assada, já enviada.
 pub(crate) struct Baked {
-    commands: wgpu::CommandBuffer,
     view: wgpu::TextureView,
     size: (u32, u32),
 }
 
 impl Baked {
-    pub(crate) fn submit(self, compositor: &mut Compositor2D, device: &wgpu::Device, queue: &wgpu::Queue) -> (TextureId, u32, u32) {
-        queue.submit(std::iter::once(self.commands));
+    pub(crate) fn adopt(self, compositor: &mut Compositor2D, device: &wgpu::Device) -> (TextureId, u32, u32) {
         (compositor.bind_owned_view(device, None, self.view), self.size.0, self.size.1)
     }
 }

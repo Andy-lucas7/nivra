@@ -278,19 +278,17 @@ fn image_texture(width: u32, height: u32, mips: u32) -> wgpu::TextureDescriptor<
     }
 }
 
-/// Imagem já na memória que a GPU lê, com a cópia e os mips gravados: falta só o submit.
-pub(crate) struct ReadyTexture {
-    texture: wgpu::Texture,
-    commands: wgpu::CommandBuffer,
-}
+/// Imagem na GPU, com a cópia e os mips já enviados.
+pub(crate) struct ReadyTexture(wgpu::Texture);
 
 /// Prepara imagens em qualquer thread. Uma arte de tela cheia são 8 MB: criar a textura e copiar isso
 /// custava um quadro inteiro a quem desenha.
 #[derive(Clone)]
 pub struct Uploader {
     device: wgpu::Device,
-    /// A wgpu exige a fila viva para gravar comandos: fechar o app no meio de um preparo a soltava antes.
-    _queue: wgpu::Queue,
+    /// Também a mantém viva: a wgpu não grava comandos depois que a fila acaba, e fechar o app no meio
+    /// de um preparo derrubava a thread.
+    queue: wgpu::Queue,
     mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
 }
 
@@ -345,7 +343,8 @@ impl Uploader {
         Pixels { buffer, stride: stride as u32, width, height }
     }
 
-    /// Imagem com mips, falta só o submit.
+    /// Imagem com mips. O envio também é feito aqui: ele espera o driver e solta memória, e isso custava
+    /// um quadro a quem desenha.
     pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
         let device = &self.device;
         let pixels = self.pixels(width, height, rgba)?;
@@ -355,7 +354,9 @@ impl Uploader {
         pixels.copy_to(&mut encoder, &texture);
         let mipgen = self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
         mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
-        Some(ReadyTexture { commands: encoder.finish(), texture })
+        self.queue.submit([encoder.finish()]);
+        crate::images::release_after(&self.queue, pixels);
+        Some(ReadyTexture(texture))
     }
 }
 
@@ -659,7 +660,7 @@ impl Compositor2D {
         }
         if mipped {
             let ready = self.uploader(device).prepare(width, height, premultiplied_rgba)?;
-            return Some(self.adopt(device, queue, ready));
+            return Some(self.adopt(device, ready));
         }
         let texture = device.create_texture(&image_texture(width, height, 1));
         queue.write_texture(
@@ -673,13 +674,12 @@ impl Compositor2D {
 
     /// O que uma thread precisa para deixar uma imagem pronta para a GPU.
     pub fn uploader(&self, device: &wgpu::Device) -> Uploader {
-        Uploader { device: device.clone(), _queue: self.queue.clone(), mipgen: Arc::clone(&self.mipgen) }
+        Uploader { device: device.clone(), queue: self.queue.clone(), mipgen: Arc::clone(&self.mipgen) }
     }
 
-    /// Envia uma imagem preparada por um [`Uploader`]: aqui sobra só o submit.
-    pub(crate) fn adopt(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ready: ReadyTexture) -> TextureId {
-        queue.submit(std::iter::once(ready.commands));
-        self.insert_owned(device, ready.texture)
+    /// Passa a usar uma imagem preparada por um [`Uploader`].
+    pub(crate) fn adopt(&mut self, device: &wgpu::Device, ready: ReadyTexture) -> TextureId {
+        self.insert_owned(device, ready.0)
     }
 
     fn insert_owned(&mut self, device: &wgpu::Device, texture: wgpu::Texture) -> TextureId {
