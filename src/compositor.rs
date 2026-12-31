@@ -286,45 +286,70 @@ pub(crate) struct ReadyTexture {
 /// Prepara imagens em qualquer thread. Uma arte de tela cheia são 8 MB: criar a textura e copiar isso
 /// custava um quadro inteiro a quem desenha.
 #[derive(Clone)]
-pub(crate) struct Uploader {
+pub struct Uploader {
     device: wgpu::Device,
     mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
 }
 
+/// Pixels já na memória que a GPU lê. Ver [`Uploader::pixels`] e [`Compositor2D::put_pixels`].
+pub struct Pixels {
+    buffer: wgpu::Buffer,
+    stride: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Pixels {
+    fn copy_to(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.stride), rows_per_image: Some(self.height) },
+            },
+            texture.as_image_copy(),
+            wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
+        );
+    }
+}
+
 impl Uploader {
-    /// `rgba` = pixels pré-multiplicados, `width`×`height`×4 bytes.
-    pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
-        let device = &self.device;
+    /// Copia `rgba` (pré-multiplicado, `width`×`height`×4 bytes) para a memória que a GPU lê. `None` =
+    /// tamanho errado ou GPU perdida.
+    pub fn pixels(&self, width: u32, height: u32, rgba: &[u8]) -> Option<Pixels> {
         let row = width as usize * 4;
-        if row == 0 || rgba.len() != row * height as usize || height == 0 {
+        if row == 0 || height == 0 || rgba.len() != row * height as usize {
             return None;
         }
+        crate::gpu::survives(|| self.stage(width, height, row, rgba))
+    }
+
+    fn stage(&self, width: u32, height: u32, row: usize, rgba: &[u8]) -> Pixels {
         // Cada linha da cópia começa num múltiplo de 256 bytes.
         let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nivra_c2d_image"),
             size: (stride * height as usize) as u64,
             usage: wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
         {
-            let mut out = staging.slice(..).get_mapped_range_mut();
+            let mut out = buffer.slice(..).get_mapped_range_mut();
             for (to, from) in out.chunks_exact_mut(stride).zip(rgba.chunks_exact(row)) {
                 to[..row].copy_from_slice(from);
             }
         }
-        staging.unmap();
+        buffer.unmap();
+        Pixels { buffer, stride: stride as u32, width, height }
+    }
+
+    /// Imagem com mips, falta só o submit.
+    pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
+        let device = &self.device;
+        let pixels = self.pixels(width, height, rgba)?;
         let mips = 32 - width.max(height).leading_zeros();
         let texture = device.create_texture(&image_texture(width, height, mips));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_image") });
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride as u32), rows_per_image: Some(height) },
-            },
-            texture.as_image_copy(),
-            texture.size(),
-        );
+        pixels.copy_to(&mut encoder, &texture);
         let mipgen = self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
         mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
         Some(ReadyTexture { commands: encoder.finish(), texture })
@@ -568,24 +593,31 @@ impl Compositor2D {
         self.create_texture_rgba_ext(device, queue, width, height, premultiplied_rgba, false)
     }
 
-    /// Troca os pixels de `id` por outros do mesmo tamanho, sem criar textura: para uma imagem que
-    /// muda várias vezes por segundo (tela capturada). `false` = tamanho diferente, textura com mips
-    /// ou id sem textura própria; aí solte e crie outra.
-    pub fn update_texture_rgba(&mut self, queue: &wgpu::Queue, id: TextureId, width: u32, height: u32, premultiplied_rgba: &[u8]) -> bool {
+    /// Mostra `pixels` em `slot`: para uma imagem que muda várias vezes por segundo (tela capturada). Do
+    /// mesmo tamanho, os pixels são trocados no lugar; senão a textura é refeita (sem mips). A cópia da
+    /// memória já foi feita por [`Uploader::pixels`], em qualquer thread.
+    pub fn put_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slot: &mut Option<TextureId>, pixels: &Pixels) {
+        let size = (pixels.width, pixels.height);
         let version = self.bump_version();
-        let Some(entry) = self.textures.get_mut(id.0 as usize).filter(|_| id != TextureId::WHITE) else { return false };
-        let Some(texture) = entry.owned.as_ref() else { return false };
-        if (texture.width(), texture.height(), texture.mip_level_count()) != (width, height, 1) || premultiplied_rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
-            return false;
+        let fits = slot.and_then(|id| self.textures.get_mut(id.0 as usize)).filter(|e| {
+            e.owned.as_ref().is_some_and(|t| (t.width(), t.height(), t.mip_level_count()) == (size.0, size.1, 1))
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_pixels") });
+        if let Some((entry, texture)) = fits.and_then(|e| e.owned.clone().map(|t| (e, t))) {
+            pixels.copy_to(&mut encoder, &texture);
+            entry.version = version;
+        } else {
+            if let Some(old) = slot.take() {
+                self.release_texture(old);
+            }
+            if size.0.max(size.1) > self.max_texture_dim {
+                return;
+            }
+            let texture = device.create_texture(&image_texture(size.0, size.1, 1));
+            pixels.copy_to(&mut encoder, &texture);
+            *slot = Some(self.insert_owned(device, texture));
         }
-        queue.write_texture(
-            texture.as_image_copy(),
-            premultiplied_rgba,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
-            texture.size(),
-        );
-        entry.version = version;
-        true
+        queue.submit(std::iter::once(encoder.finish()));
     }
 
     /// Como `create_texture_rgba`, com cadeia de mips gerada na GPU (imagens estáticas: evita
@@ -636,7 +668,7 @@ impl Compositor2D {
     }
 
     /// O que uma thread precisa para deixar uma imagem pronta para a GPU.
-    pub(crate) fn uploader(&self, device: &wgpu::Device) -> Uploader {
+    pub fn uploader(&self, device: &wgpu::Device) -> Uploader {
         Uploader { device: device.clone(), mipgen: Arc::clone(&self.mipgen) }
     }
 

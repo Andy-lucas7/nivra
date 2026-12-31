@@ -326,7 +326,12 @@ fn textura_trocada_no_lugar_aparece() {
     let Some((mut r, mut s, out)) = screen() else { return };
     let pixels = |v: u8| [v, v, v, 255].repeat(16);
     let (device, queue) = (r.gpu.device().clone(), r.gpu.queue().clone());
-    let id = r.compositor.create_texture_rgba(&device, &queue, 4, 4, &pixels(40)).unwrap();
+    let up = r.compositor.uploader(&device);
+    // As cópias são feitas em outra thread, como no uso real.
+    let staged = |v: u8| std::thread::scope(|s| s.spawn(|| up.pixels(4, 4, &pixels(v)).unwrap()).join().unwrap());
+    let mut slot = None;
+    r.compositor.put_pixels(&device, &queue, &mut slot, &staged(40));
+    let id = slot.unwrap();
     let mut middle = |r: &mut Renderer| {
         r.begin(SIZE);
         r.back(1.0).texture(1, id, nivra::Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32), [0.0, 0.0, 1.0, 1.0], 0.0, [1.0; 4]);
@@ -336,9 +341,13 @@ fn textura_trocada_no_lugar_aparece() {
         px[px.len() / 2 + SIZE.0 as usize * 2]
     };
     assert_eq!((middle(&mut r), middle(&mut r)), (40, 40));
-    assert!(r.compositor.update_texture_rgba(&queue, id, 4, 4, &pixels(200)));
+    r.compositor.put_pixels(&device, &queue, &mut slot, &staged(200));
+    assert_eq!(slot, Some(id));
     assert_eq!(middle(&mut r), 200);
-    assert!(!r.compositor.update_texture_rgba(&queue, id, 2, 8, &pixels(9)));
+    // De outro tamanho, a textura é refeita.
+    r.compositor.put_pixels(&device, &queue, &mut slot, &up.pixels(2, 8, &pixels(9)).unwrap());
+    assert!(slot.is_some());
+    assert!(up.pixels(3, 4, &pixels(9)).is_none());
 }
 
 /// Com orçamento, uma tela cheia de textos novos sai em vários quadros e termina igual.
@@ -346,6 +355,7 @@ fn textura_trocada_no_lugar_aparece() {
 fn letras_divididas_terminam_iguais() {
     let Some((mut whole, mut sa, pa)) = screen() else { return };
     let Some((mut parts, mut sb, pb)) = screen() else { return };
+    parts.warm();
     parts.text.set_budget(Some(std::time::Duration::ZERO));
     let page = |r: &mut Renderer, s: &mut nivra::gpu::WindowSurface| {
         r.begin(SIZE);

@@ -31,7 +31,9 @@ use cosmic_text::{
     fontdb, Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
     Wrap,
 };
-use glyphon::{Cache, ColorMode, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
+use glyphon::{
+    Cache, ColorMode, ContentType, CustomGlyph, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+};
 
 /// Callback de plataforma que resolve apenas os arquivos de fonte (`.ttf/.otf/.ttc/.otc`) de uma
 /// família específica, sem carregar todas as fontes do sistema operacional.
@@ -527,6 +529,43 @@ impl TextSystem {
         }
     }
 
+    /// Dá logo ao atlas de letras o tamanho de uso e cria a folha delas. Ao crescer, o glyphon rasteriza de novo tudo o que já
+    /// está nele; crescendo aos poucos, isso caía no meio dos primeiros quadros de cada tela.
+    pub(crate) fn warm(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let side = ATLAS_SIDE.min(self.max_texture_dim);
+        let empty = Buffer::new_empty(Metrics::new(16.0, 16.0));
+        // Um desenho em branco que só cabe num atlas desse lado. É o mais antigo dele: o primeiro a sair.
+        let sheet = [CustomGlyph { id: 0, left: 0.0, top: 0.0, width: side as f32, height: side as f32, color: None, snap_to_physical_pixel: true, metadata: 0 }];
+        let mut pen = Pen {
+            device,
+            queue,
+            fonts: &mut self.fonts.system,
+            swash: &mut self.swash,
+            atlas: &mut self.atlas,
+            viewport: &mut self.viewport,
+            renderer: &mut self.renderer,
+        };
+        let edge = i32::try_from(side).unwrap_or(i32::MAX);
+        let ready = pen.prepare((side, side), || {
+            vec![TextArea {
+                buffer: &empty,
+                left: 0.0,
+                top: 0.0,
+                scale: 1.0,
+                bounds: TextBounds { left: 0, top: 0, right: edge, bottom: edge },
+                default_color: Color::rgb(255, 255, 255),
+                custom_glyphs: &sheet,
+            }]
+        });
+        // O primeiro uso do pipeline também sai daqui, e a folha fica pronta.
+        let sheet = new_sheet(device, (SHEET_WARM.0.min(self.max_texture_dim), SHEET_WARM.1));
+        let mut encoder = pen.encoder();
+        let _ = pen.pass(&mut encoder, &sheet.create_view(&wgpu::TextureViewDescriptor::default()), ready);
+        queue.submit(std::iter::once(encoder.finish()));
+        pen.atlas.trim();
+        self.sheet = Some(sheet);
+    }
+
     /// Tempo de CPU por quadro para desenhar letras. `None` (o normal) desenha tudo de uma vez. Com um
     /// valor, peça outro quadro enquanto [`TextSystem::has_pending`]: um texto novo que não coube aparece
     /// num dos próximos, e a tela não perde quadro.
@@ -597,7 +636,7 @@ impl TextSystem {
     /// Solta os slots sem uso nas últimas `passes` passadas e devolve as chaves deles.
     pub fn sweep_idle(&mut self, passes: u64) -> Vec<String> {
         let oldest = self.serial.saturating_sub(passes);
-        if self.sheet_serial < oldest {
+        if self.sheet_serial < oldest && self.sheet.as_ref().is_some_and(|t| t.width() > SHEET_WARM.0 || t.height() > SHEET_WARM.1) {
             self.sheet = None;
         }
         let mut dead = Vec::new();
@@ -866,12 +905,13 @@ impl TextSystem {
             if !common.is_empty() {
                 self.sheet_serial = self.serial;
                 pen.batch(&common, &mut self.sheet, SHEET_SIDE.min(self.max_texture_dim));
+                // As letras do lote já estão nas texturas: o atlas pode trocá-las em vez de crescer.
+                pen.atlas.trim();
             }
             if self.budget.is_some_and(|b| began.elapsed() >= b) {
                 break;
             }
         }
-        self.atlas.trim();
         // Glifos já rasterizados nas texturas GPU dos slots: solta bitmaps CPU do swash.
         if !self.slots.values().any(|s| s.needs_raster) {
             self.swash = SwashCache::new();
@@ -881,8 +921,16 @@ impl TextSystem {
 
 // ───────────────────────── Raster ─────────────────────────
 
+/// Lado do atlas de letras depois de [`TextSystem::warm`] (1 MB): cabem as de várias telas.
+const ATLAS_SIDE: u32 = 1024;
+
+/// O desenho em branco de [`TextSystem::warm`], quando o glyphon o pede.
+fn blank(r: RasterizeCustomGlyphRequest) -> Option<RasterizedCustomGlyph> {
+    Some(RasterizedCustomGlyph { data: vec![0; usize::from(r.width) * usize::from(r.height)], content_type: ContentType::Mask })
+}
+
 /// Letras rasterizadas de uma vez quando há orçamento: o relógio só é olhado entre um lote e outro.
-const BATCH_LETTERS: usize = 60;
+const BATCH_LETTERS: usize = 30;
 
 /// Quantos textos de uma fila `(já estava na tela, letras)` entram no próximo lote. Os que já estavam na
 /// tela saem todos juntos: a caixa deles já é a do texto novo.
@@ -896,6 +944,23 @@ fn batch(queue: impl Iterator<Item = (bool, usize)>) -> usize {
         count += 1;
     }
     count
+}
+
+/// Folha criada por [`TextSystem::warm`] (4 MB): cabe um lote de letras grandes. Uma maior sai depois de um
+/// tempo sem uso; esta fica, porque criar a folha no meio de um quadro custa mais que desenhar nela.
+const SHEET_WARM: (u32, u32) = (2048, 512);
+
+fn new_sheet(device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nivra_text_sheet"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: TEXT_TEXTURE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
 }
 
 /// Lado máximo da folha em que os textos novos são desenhados juntos.
@@ -980,20 +1045,7 @@ impl Pen<'_> {
             }
             if sheet.as_ref().is_none_or(|t| t.width() < page.size.0 || t.height() < page.size.1) {
                 let old = sheet.as_ref().map_or((0, 0), |t| (t.width(), t.height()));
-                *sheet = Some(self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("nivra_text_sheet"),
-                    size: wgpu::Extent3d {
-                        width: page.size.0.max(old.0),
-                        height: page.size.1.max(old.1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: TEXT_TEXTURE_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                }));
+                *sheet = Some(new_sheet(self.device, (page.size.0.max(old.0).max(SHEET_WARM.0.min(side)), page.size.1.max(old.1).max(SHEET_WARM.1.min(side)))));
             }
             let Some(sheet) = sheet.as_ref() else { continue };
             if !self.together(sheet, &page, slots) {
@@ -1010,7 +1062,7 @@ impl Pen<'_> {
         for attempt in 0..2 {
             if self
                 .renderer
-                .prepare(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash)
+                .prepare_with_custom(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash, blank)
                 .is_ok()
             {
                 return true;

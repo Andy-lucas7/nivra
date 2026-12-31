@@ -125,11 +125,12 @@ impl Renderer {
         }
     }
 
-    /// Compila os shaders que só seriam usados na primeira imagem, no primeiro borrão e em cada
+    /// Prepara o atlas de letras e compila os shaders que só seriam usados na primeira imagem, no primeiro borrão e em cada
     /// receita registrada. Chame antes de mostrar a janela: no meio dos primeiros quadros, cada um
     /// custaria um engasgo.
     pub fn warm(&mut self) {
         self.images.warm(&mut self.compositor, self.gpu.device());
+        self.text.warm(self.gpu.device(), self.gpu.queue());
     }
 
     // ───────────────────────── Desenhar ─────────────────────────
