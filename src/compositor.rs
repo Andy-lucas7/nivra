@@ -258,6 +258,7 @@ pub struct Compositor2D {
     next_version: u64,
     /// Gerador de mips (criado no 1º upload de imagem com mips).
     mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
+    queue: wgpu::Queue,
 }
 
 fn image_texture(width: u32, height: u32, mips: u32) -> wgpu::TextureDescriptor<'static> {
@@ -288,6 +289,8 @@ pub(crate) struct ReadyTexture {
 #[derive(Clone)]
 pub struct Uploader {
     device: wgpu::Device,
+    /// A wgpu exige a fila viva para gravar comandos: fechar o app no meio de um preparo a soltava antes.
+    _queue: wgpu::Queue,
     mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
 }
 
@@ -471,6 +474,7 @@ impl Compositor2D {
             free: Vec::new(),
             max_texture_dim: device.limits().max_texture_dimension_2d,
             mipgen: Arc::default(),
+            queue: queue.clone(),
             next_version: 1,
         };
         this.install_white(device, queue);
@@ -669,7 +673,7 @@ impl Compositor2D {
 
     /// O que uma thread precisa para deixar uma imagem pronta para a GPU.
     pub fn uploader(&self, device: &wgpu::Device) -> Uploader {
-        Uploader { device: device.clone(), mipgen: Arc::clone(&self.mipgen) }
+        Uploader { device: device.clone(), _queue: self.queue.clone(), mipgen: Arc::clone(&self.mipgen) }
     }
 
     /// Envia uma imagem preparada por um [`Uploader`]: aqui sobra só o submit.
@@ -1469,4 +1473,19 @@ fn f32_to_f16(x: f32) -> u16 {
     let half = sign | ((e as u16) << 10) | (man >> 13) as u16;
     // Arredonda para o mais próximo (o carry pode subir o expoente, o que é o certo).
     if man & 0x1000 != 0 { half + 1 } else { half }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fechar o app com imagens ainda sendo preparadas não pode derrubar a thread delas.
+    #[test]
+    fn preparo_sobrevive_ao_fim_do_renderer() {
+        let Ok(gpu) = crate::gpu::GpuContext::new_headless() else { return };
+        let compositor = Compositor2D::new(gpu.device(), gpu.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        let up = compositor.uploader(gpu.device());
+        drop((compositor, gpu));
+        std::thread::spawn(move || assert!(up.prepare(64, 64, &[255; 64 * 64 * 4]).is_some())).join().unwrap();
+    }
 }

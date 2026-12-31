@@ -379,3 +379,44 @@ fn letras_divididas_terminam_iguais() {
     }
     assert!(*pa.lock().unwrap() == *pb.lock().unwrap(), "quadro dividido saiu diferente");
 }
+
+/// A imagem assada por uma thread aparece com o desenho da receita sobre a fonte dela.
+#[test]
+fn imagem_assada_aparece() {
+    use nivra::bake::{baked_path, BakeRun, Recipe, RecipeSource, SourceImage};
+    struct Dim;
+    impl Recipe for Dim {
+        fn source(&self, args: &str) -> Option<RecipeSource> {
+            Some(RecipeSource { path: args.into(), need: nivra::Need::Full, required: true })
+        }
+        fn draw(&mut self, run: &mut BakeRun<'_>, _: &str, source: Option<&SourceImage>) -> Option<(wgpu::TextureView, (u32, u32))> {
+            Some((run.copy(&source?.view, [0.0, 0.0, 1.0, 1.0], 0.5, (8, 8)), (8, 8)))
+        }
+    }
+    let Some((mut r, mut s, out)) = screen() else { return };
+    let art = std::env::temp_dir().join(format!("nivra-assada-{}.png", std::process::id()));
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 100, 40, 255])).save(&art).unwrap();
+    r.images.register_recipe("meia", Box::new(Dim));
+    let path = baked_path("meia", &art.display().to_string());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        r.begin(SIZE);
+        let img = r.back(1.0).image_for(&path, nivra::Need::Full);
+        if let Some(img) = img {
+            r.back(1.0).texture(1, img.id, nivra::Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32), [0.0, 0.0, 1.0, 1.0], 0.0, [1.0; 4]);
+        }
+        r.finish();
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        if img.is_some() {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "a imagem assada não chegou");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_file(&art);
+    let px = out.lock().unwrap();
+    let at = px.len() / 2 + SIZE.0 as usize * 2;
+    for (got, want) in px[at..at + 3].iter().zip([20u8, 50, 100]) {
+        assert!(got.abs_diff(want) <= 1, "{:?}", &px[at..at + 4]);
+    }
+}

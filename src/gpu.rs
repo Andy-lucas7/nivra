@@ -8,6 +8,7 @@
 //! chamador decidir (repetir, refazer a janela, refazer o device). Render targets só são
 //! recriados em resize/recriação. Este módulo não conhece Win32.
 
+use crate::trace::span;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -536,8 +537,8 @@ impl WindowSurface {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("nivra_offscreen_frame"),
                 });
-            record(&mut encoder, view);
-            gpu.queue.submit(std::iter::once(encoder.finish()));
+            span("gravar", || record(&mut encoder, view));
+            span("enviar", || gpu.queue.submit(std::iter::once(encoder.finish())));
             return presenter.present(gpu, texture);
         }
         let SurfaceBackend::Wgpu { surface, .. } = &mut self.backend else {
@@ -546,7 +547,7 @@ impl WindowSurface {
 
         let taken = match self.pending.take() {
             Some(frame) => Ok(frame),
-            None => match survives(|| surface.get_current_texture()) {
+            None => match span("pegar tela", || survives(|| surface.get_current_texture())) {
                 Some(taken) => taken,
                 None => return FrameStatus::DeviceLost,
             },
@@ -580,13 +581,13 @@ impl WindowSurface {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("nivra_frame"),
             });
-        record(&mut encoder, &view);
-        gpu.queue.submit(std::iter::once(encoder.finish()));
+        span("gravar", || record(&mut encoder, &view));
+        span("enviar", || gpu.queue.submit(std::iter::once(encoder.finish())));
 
         if frame.suboptimal {
             self.stale = true;
         }
-        if survives(|| frame.present()).is_some() {
+        if span("mostrar", || survives(|| frame.present())).is_some() {
             FrameStatus::Presented
         } else {
             FrameStatus::DeviceLost

@@ -23,6 +23,7 @@
 //! # }
 //! ```
 
+use crate::trace::span;
 use crate::compositor::{BlendKind, Canvas, Compositor2D, QuadInstance, QuadKind, TextureId};
 use crate::geom::IDENTITY;
 use crate::glass::{hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer, GlassStats, LookKey};
@@ -254,9 +255,12 @@ impl Renderer {
         };
         // A cena entra na frente como um quad de tela cheia, por baixo de tudo.
         full(scene, &mut self.front);
-        self.text.flush(self.gpu.device(), self.gpu.queue());
-        let back_changed = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
-        self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+        span("letras", || self.text.flush(self.gpu.device(), self.gpu.queue()));
+        let back_changed = span("quads", || {
+            let changed = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+            self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+            changed
+        });
 
         self.back_glass.measure(&self.layer, &self.back);
         self.front_glass.measure(&self.layer, &self.front);
@@ -271,7 +275,7 @@ impl Renderer {
                 self.blit.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
             }
         }
-        self.glass.flush(&mut self.layer, self.gpu.device(), self.gpu.queue());
+        span("vidro", || self.glass.flush(&mut self.layer, self.gpu.device(), self.gpu.queue()));
 
         // A cena guardada ainda serve? Só se os quads, os vidros e os textos dela são os mesmos.
         let cache = &mut self.scene;
