@@ -123,6 +123,20 @@ fn gradient_t(inst: Inst, local: vec2<f32>) -> f32 {
     return fract(a / TAU + 1.0);
 }
 
+// Cobertura da borda para a cor `rgb`. A área do pixel é linear (caixa de 1 px), mas a mistura é
+// feita na codificação da tela: um branco com 50 % de área sairia com ~22 % da luz e a curva clara
+// sobre escuro apareceria em degraus. O expoente devolve essa luz só às cores claras.
+fn edge_coverage(area: f32, rgb: vec3<f32>) -> f32 {
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let gamma = 1.0 + 0.8 * smoothstep(0.45, 1.0, luma);
+    return pow(max(area, 1e-6), 1.0 / gamma) * step(1e-6, area);
+}
+
+// Fração do pixel do lado de dentro do contorno a `d` px locais (`aa` = 1 px de tela).
+fn inside_area(d: f32, aa: f32) -> f32 {
+    return clamp(0.5 - d / aa, 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let local_dx = dpdx(in.local);
@@ -142,8 +156,6 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let cov = 1.0 - smoothstep(-blur, blur, d);
         out = vec4<f32>(inst.color.rgb * inst.color.a, inst.color.a) * cov;
     } else {
-        let cov = 1.0 - smoothstep(-0.5 * aa, 0.5 * aa, d);
-
         var fill = inst.color;
         if (inst.mode.y != 0u) {
             fill = mix(inst.color, inst.color2, clamp(gradient_t(inst, in.local), 0.0, 1.0));
@@ -173,20 +185,24 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 
         // Borda interna: faixa de largura `bw` junto ao contorno, por cima do preenchimento.
         let bw = inst.shape.y;
+        // Cor que aparece no contorno (decide a correção da cobertura). Imagens e texto ficam
+        // com a área pura: a cor deles não é a do quad.
+        var edge = select(vec3<f32>(0.0), fill.rgb, kind == KIND_SOLID);
         if (bw > 0.0) {
-            let bmask = smoothstep(-bw - 0.5 * aa, -bw + 0.5 * aa, d);
+            edge = inst.border.rgb;
+            let bmask = edge_coverage(1.0 - inside_area(d + bw, aa), inst.border.rgb);
             let bc = inst.border;
             let bp = vec4<f32>(bc.rgb * bc.a, bc.a);
             rgba = rgba * (1.0 - bmask * bc.a) + bp * bmask;
         }
 
-        out = rgba * cov;
+        out = rgba * edge_coverage(inside_area(d, aa), edge);
     }
 
     // Máscara retangular arredondada em espaço de tela (AA de 1 px).
     if (inst.clip.z >= 0.0) {
         let cd = sd_round_box(in.world - inst.clip.xy, inst.clip.zw, inst.shape.w);
-        out = out * (1.0 - smoothstep(-0.5, 0.5, cd));
+        out = out * inside_area(cd, 1.0);
     }
 
     return out;
