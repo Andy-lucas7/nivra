@@ -79,6 +79,8 @@ pub(super) struct Targets {
     /// calculados.
     down_key: Option<(u64, u64, u64)>,
     down_depth: usize,
+    /// Até que nível a descida ainda guarda o conteúdo de antes do dano deste quadro.
+    down_stale: usize,
     /// Relógio do último uso.
     used: u64,
 }
@@ -94,6 +96,7 @@ impl Targets {
             slots: Vec::with_capacity(RESULT_SLOTS),
             down_key: None,
             down_depth: 0,
+            down_stale: 0,
             used: 0,
         }
     }
@@ -139,6 +142,48 @@ pub(super) fn plan_blur(blur_q: u16, src_w: u32, mip0_w: u32) -> (usize, f32) {
     (level, sigma.clamp(0.45, 4.2))
 }
 
+pub(super) fn blur_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nivra_glass_blur_layout"),
+        entries: &[
+            dynamic_uniform_entry(0),
+            texture_entry(1, wgpu::ShaderStages::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+pub(super) fn blur_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ring: &ParamRing, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nivra_glass_blur_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ring.binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// Alcance do borrão de um nível, em texels dele: a descida mais os 7 da Gaussiana.
+fn vertical_reach(level: usize) -> u32 {
+    2 * (level as u32 + 1) + 7
+}
+
 pub(super) struct BlurPyramid {
     pub(super) down: wgpu::RenderPipeline,
     pub(super) gauss: wgpu::RenderPipeline,
@@ -152,23 +197,12 @@ pub(super) struct BlurPyramid {
     pub(super) frame_floor: u64,
     /// Qualidade: fração da resolução da saída no mip 0 (`RenderQuality`).
     pub(super) res_scale: f32,
+    pub(super) damage: Option<SourceDamage>,
 }
 
 impl BlurPyramid {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nivra_glass_blur_layout"),
-            entries: &[
-                dynamic_uniform_entry(0),
-                texture_entry(1, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let layout = blur_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nivra_glass_blur_pipeline_layout"),
             bind_group_layouts: &[&layout],
@@ -199,6 +233,7 @@ impl BlurPyramid {
             clock: 1,
             frame_floor: 1,
             res_scale: 1.0,
+            damage: None,
         }
     }
 
@@ -224,24 +259,7 @@ impl BlurPyramid {
         ring: &ParamRing,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nivra_glass_blur_group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ring.binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
+        blur_group(device, &self.layout, &self.sampler, ring, view)
     }
 
     /// Índice da pirâmide de fontes de tamanho `src`. Uma nova toma o lugar da que está há mais
@@ -275,6 +293,16 @@ impl BlurPyramid {
         self.targets.clear();
     }
 
+    /// Bytes das texturas em uso.
+    pub(super) fn bytes(&self) -> u64 {
+        let of = |z: (u32, u32)| u64::from(z.0) * u64::from(z.1) * 4;
+        let set = |t: &Targets| {
+            let levels: u64 = (0..MAX_LEVELS).map(|l| of(t.sizes[l]) * (u64::from(t.down[l].is_some()) + u64::from(t.horiz[l].is_some()))).sum();
+            levels + t.slots.iter().map(|s| of(s.size)).sum::<u64>()
+        };
+        self.targets.iter().map(set).sum()
+    }
+
     pub(super) fn invalidate_content(&mut self, content_hash: u64) {
         for t in &mut self.targets {
             for slot in &mut t.slots {
@@ -286,8 +314,18 @@ impl BlurPyramid {
             if t.down_key.is_some_and(|k| k.0 == content_hash) {
                 t.down_key = None;
                 t.down_depth = 0;
+                t.down_stale = 0;
             }
         }
+    }
+
+    /// Px da fonte em que um borrão de `blur_px` muda quando ela muda em `area`.
+    pub(super) fn reach(&self, blur_px: f32, src: (u32, u32), area: Area) -> Area {
+        let sizes = mip_sizes(src, self.res_scale);
+        let (level, _) = plan_blur(quantize_blur(blur_px), src.0, sizes[0].0);
+        let near = vertical_reach(level);
+        // De volta à fonte, mais o texel vizinho que a ampliação bilinear mistura.
+        scale_area(scale_area(area, src, sizes[level], [near; 2]), sizes[level], src, [1 << (level + 2); 2])
     }
 
     pub(super) fn view(&self, handle: BlurHandle) -> Option<&wgpu::TextureView> {
@@ -337,6 +375,13 @@ impl BlurPyramid {
         let needs_mip0_down = src.width as f32 > t.sizes[0].0 as f32 * 1.15
             || src.height as f32 > t.sizes[0].1 as f32 * 1.15;
 
+        // O fundo mudou só em parte: o borrão de antes é corrigido no lugar.
+        let damage = self.damage.filter(|d| (d.content_hash, d.to) == (req.content_hash, req.frame_token));
+        let before = damage.and_then(|d| {
+            let key = CacheKey { frame_token: d.from, ..key };
+            t.slots.iter().position(|s| s.key == Some(key) && s.size == mip_size)
+        });
+
         // Lugar do resultado: o menos usado que este frame ainda não tocou, ou um novo.
         let idle = t
             .slots
@@ -345,6 +390,7 @@ impl BlurPyramid {
             .filter(|(_, s)| s.stamp < floor)
             .min_by_key(|(_, s)| (u8::from(s.size != mip_size), s.stamp))
             .map(|(i, _)| i);
+        let idle = before.or(idle);
         if idle.is_none() && t.slots.len() >= MAX_RESULT_SLOTS {
             return None;
         }
@@ -352,6 +398,8 @@ impl BlurPyramid {
         // Cadeia de descida reaproveitada entre blurs do mesmo conteúdo/frame.
         let chain = (req.content_hash, src.id, req.frame_token);
         if t.down_key != Some(chain) {
+            let follows = damage.is_some_and(|d| t.down_key == Some((req.content_hash, src.id, d.from)));
+            t.down_stale = if follows { t.down_depth } else { 0 };
             t.down_key = Some(chain);
             t.down_depth = 0;
         }
@@ -376,6 +424,7 @@ impl BlurPyramid {
         for lvl in 0..=level {
             if need_down && lvl >= start_lvl && self.targets[set].down[lvl].is_none() {
                 let made = self.level(device, ring, "nivra_glass_down", self.targets[set].sizes[lvl]);
+                self.targets[set].down_stale = self.targets[set].down_stale.min(lvl);
                 self.targets[set].down[lvl] = Some(made);
             }
         }
@@ -412,6 +461,9 @@ impl BlurPyramid {
             g.1 = now;
         }
 
+        let src_size = (src.width, src.height);
+        let part = |to: (u32, u32), reach: [u32; 2]| damage.map(|d| scale_area(d.area, src_size, to, reach));
+
         // Passo 1: Downsample 2× progressivo (anti-aliased, 4 taps bilineares).
         let force_opaque = if req.opaque { 1.0 } else { 0.0 };
         if need_down && level >= first_down {
@@ -431,14 +483,20 @@ impl BlurPyramid {
                     b: [0.0; 4],
                 };
                 let dyn_off = ring.push(queue, &params)?;
-                record_fullscreen(
+                // Cada descida alcança 1 texel da anterior, que já traz a folga dela: 2 por nível sobram.
+                let area = part(t.sizes[lvl], [2 * (lvl as u32 + 1); 2]).filter(|_| lvl < t.down_stale);
+                record_area(
                     encoder,
                     "nivra_glass_down_pass",
                     &self.down,
                     group,
                     dyn_off,
                     &t.down[lvl].as_ref()?.tex.view,
+                    area,
                 );
+                let n = pixels(area.unwrap_or([0, 0, t.sizes[lvl].0, t.sizes[lvl].1]));
+                stats.blur_pixels += n;
+                stats.blur_reads += n * 4;
                 stats.blur_passes += 1;
             }
             t.down_depth = t.down_depth.max(level + 1);
@@ -460,13 +518,25 @@ impl BlurPyramid {
             b: [0.0; 4],
         };
         let off_h = ring.push(queue, &params_h)?;
-        record_fullscreen(
+        // O passe vertical lê 7 linhas para cada lado do horizontal, que por isso refaz mais delas.
+        let near = vertical_reach(level);
+        let edge = 3 + mip_size.1.div_ceil(1000);
+        let (area_h, area_v) = match before {
+            Some(_) => (part(mip_size, [near, near + 8 + edge]), part(mip_size, [near, near])),
+            None => (None, None),
+        };
+        let whole = [0, 0, mip_size.0, mip_size.1];
+        let n = pixels(area_h.unwrap_or(whole)) + pixels(area_v.unwrap_or(whole));
+        stats.blur_pixels += n;
+        stats.blur_reads += n * 15;
+        record_area(
             encoder,
             "nivra_glass_gauss_h",
             &self.gauss,
             gauss_in,
             off_h,
             &t.horiz[level].as_ref()?.tex.view,
+            area_h,
         );
         stats.blur_passes += 1;
 
@@ -475,13 +545,14 @@ impl BlurPyramid {
             b: [0.0; 4],
         };
         let off_v = ring.push(queue, &params_v)?;
-        record_fullscreen(
+        record_area(
             encoder,
             "nivra_glass_gauss_v",
             &self.gauss,
             &t.horiz[level].as_ref()?.read,
             off_v,
             &t.slots[victim].tex.view,
+            area_v,
         );
         stats.blur_passes += 1;
 

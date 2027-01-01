@@ -108,6 +108,11 @@ pub struct GpuContext {
     uncaptured_error: Arc<AtomicBool>,
 }
 
+/// Com 4 MB sobram uns 6 MB a mais, mas a primeira abertura depois de dormir demora 5 ms a mais.
+const BLOCK: u64 = 8 << 20;
+/// Texturas e buffers ligados ao mesmo tempo (32 bytes cada).
+const MAX_BINDINGS: u32 = 32_768;
+
 impl GpuContext {
     /// Cria a instância DX12, a primeira superfície e o adapter `LowPower` compatível com ela
     /// (cai para o adapter de software se não houver GPU compatível).
@@ -156,8 +161,12 @@ impl GpuContext {
             &wgpu::DeviceDescriptor {
                 label: Some("nivra_dx12_device"),
                 required_features,
-                // Blocos de subalocação mínimos (8 MB device / 4 MB host em vez de 256 MB / 64 MB).
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                // No DX12 a wgpu reserva já a tabela de descritores inteira: o milhão do padrão são 32 MB
+                // parados. Uma interface usa algumas centenas.
+                required_limits: wgpu::Limits { max_non_sampler_bindings: MAX_BINDINGS, ..Default::default() },
+                // Blocos mínimos da wgpu (4 MB). Uma textura pequena que fica segura o bloco inteiro: nos de
+                // 8 MB do `MemoryUsage`, o app escondido usava 12 MB e reservava 36.
+                memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: BLOCK..BLOCK },
                 ..Default::default()
             },
             None,

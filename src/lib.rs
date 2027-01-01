@@ -27,6 +27,7 @@
 
 pub mod bake;
 pub mod compositor;
+mod damage;
 pub mod geom;
 pub mod glass;
 pub mod governor;
@@ -40,6 +41,7 @@ pub mod stages;
 pub mod system_fonts;
 pub mod text;
 pub mod trace;
+mod turn;
 
 pub use geom::Rect;
 pub use images::Need;

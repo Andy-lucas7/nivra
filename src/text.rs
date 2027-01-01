@@ -35,6 +35,8 @@ use glyphon::{
     Cache, ColorMode, ContentType, CustomGlyph, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
+use crate::trace::span;
+
 /// Callback de plataforma que resolve apenas os arquivos de fonte (`.ttf/.otf/.ttc/.otc`) de uma
 /// família específica, sem carregar todas as fontes do sistema operacional.
 pub type FontResolver = Box<dyn Fn(&str) -> Vec<PathBuf> + Send>;
@@ -258,6 +260,7 @@ pub struct TextSystem {
     /// Última geração de textura entregue: nenhum slot repete a de outro, nem a de um já solto.
     last_tex_gen: u64,
     rasters: u64,
+    rewritten: Vec<u64>,
     serial: u64,
     /// Folha em que os textos novos são desenhados juntos, e a última passada que a usou.
     sheet: Option<wgpu::Texture>,
@@ -521,6 +524,7 @@ impl TextSystem {
             stretcher: None,
             last_tex_gen: 0,
             rasters: 0,
+            rewritten: Vec::new(),
             serial: 0,
             sheet: None,
             sheet_serial: 0,
@@ -648,6 +652,11 @@ impl TextSystem {
             keep
         });
         dead
+    }
+
+    /// `tex_gen` das texturas reescritas desde a última chamada.
+    pub(crate) fn take_rewritten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.rewritten)
     }
 
     /// Quantos textos já foram rasterizados. Se não andou entre dois quadros, nenhuma textura de
@@ -885,6 +894,7 @@ impl TextSystem {
         };
         let mut rest = &mut pending[..];
         while !rest.is_empty() {
+            let batch_began = Instant::now();
             let count = match self.budget {
                 None => rest.len(),
                 Some(_) => batch(rest.iter().map(|s| (s.painted, s.key.text.len()))),
@@ -896,9 +906,10 @@ impl TextSystem {
                 slot.needs_raster = false;
                 slot.painted = true;
                 self.rasters += 1;
+                self.rewritten.push(slot.tex_gen);
                 // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon. Sem contornos
                 // (fonte bitmap/emoji), cai no raster comum.
-                if slot.stretch <= 1.004 || !pen.stretched(slot, self.stretcher.as_deref_mut()) {
+                if slot.stretch <= 1.004 || !span("letras: alongar", || pen.stretched(slot, self.stretcher.as_deref_mut())) {
                     common.push(&**slot);
                 }
             }
@@ -908,7 +919,8 @@ impl TextSystem {
                 // As letras do lote já estão nas texturas: o atlas pode trocá-las em vez de crescer.
                 pen.atlas.trim();
             }
-            if self.budget.is_some_and(|b| began.elapsed() >= b) {
+            // Outro lote custa mais ou menos o que este custou: só entra se couber.
+            if self.budget.is_some_and(|b| began.elapsed() + batch_began.elapsed() > b) {
                 break;
             }
         }
@@ -1060,11 +1072,12 @@ impl Pen<'_> {
     fn prepare<'t>(&mut self, size: (u32, u32), areas: impl Fn() -> Vec<TextArea<'t>>) -> bool {
         self.viewport.update(self.queue, Resolution { width: size.0, height: size.1 });
         for attempt in 0..2 {
-            if self
-                .renderer
-                .prepare_with_custom(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash, blank)
-                .is_ok()
-            {
+            let ready = span("letras: glifos", || {
+                self.renderer
+                    .prepare_with_custom(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash, blank)
+                    .is_ok()
+            });
+            if ready {
                 return true;
             }
             if attempt == 0 {
@@ -1104,7 +1117,7 @@ impl Pen<'_> {
         // Sem glifos (atlas cheio ou glifo removido dele): a textura fica transparente até a próxima
         // mudança de texto.
         let _ = self.pass(&mut encoder, &tex.view, ready);
-        self.queue.submit(std::iter::once(encoder.finish()));
+        span("letras: enviar", || self.queue.submit(std::iter::once(encoder.finish())));
     }
 
     /// Os textos de uma folha, desenhados juntos e copiados cada um para a sua textura. `false` =
@@ -1139,7 +1152,7 @@ impl Pen<'_> {
                 wgpu::Extent3d { width: tex.cap.0, height: tex.cap.1, depth_or_array_layers: 1 },
             );
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
+        span("letras: enviar", || self.queue.submit(std::iter::once(encoder.finish())));
         true
     }
 
