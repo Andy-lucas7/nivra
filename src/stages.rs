@@ -27,6 +27,8 @@ pub struct StageTarget<'a> {
     pub snapshot: &'a wgpu::Texture,
     pub size: (u32, u32),
     pub clear: [f32; 4],
+    /// Só estes pixels (`[x0, y0, x1, y1)`), sobre o que o alvo já tem. Não vale com vidro aninhado.
+    pub area: Option<[u32; 4]>,
 }
 
 /// O que o blur precisa para rodar neste quadro.
@@ -147,6 +149,6 @@ impl GlassStages {
         }
         let total = compositor.batch_count(canvas);
         let (g, l) = (&*glass, &*layer);
-        compositor.render_range_with(encoder, target.view, clear.take(), canvas, start..total, |pass, m| g.draw(l, pass, m));
+        compositor.render_area(encoder, target.view, clear.take(), canvas, start..total, target.area, |pass, m| g.draw(l, pass, m));
     }
 }
