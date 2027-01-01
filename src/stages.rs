@@ -15,6 +15,8 @@ const MAX_LEVEL: u32 = 3;
 #[derive(Default)]
 pub struct GlassStages {
     level: Vec<u32>,
+    /// Vidro logo atrás de cada um.
+    under: Vec<Option<u32>>,
     by_level: [Vec<u32>; MAX_LEVEL as usize + 1],
 }
 
@@ -58,22 +60,29 @@ impl GlassStages {
         let upright = |b: [f32; 4]| (b[0] - 1.0).abs() < 1e-3 && (b[3] - 1.0).abs() < 1e-3 && b[1].abs() < 1e-3 && b[2].abs() < 1e-3;
         self.level.clear();
         self.level.resize(layer.len(), 0);
+        self.under.clear();
+        self.under.resize(layer.len(), None);
         for (j, &m) in order.iter().enumerate() {
             let Some((c, h, b)) = layer.extent(m as usize) else { continue };
             if !upright(b) {
                 continue;
             }
             let mut lv = 0u32;
+            let mut under = None;
             for &e in &order[..j] {
                 let Some((ec, eh, eb)) = layer.extent(e as usize) else { continue };
                 let inside = (c[0] - ec[0]).abs() + h[0] <= eh[0] + 1.5 && (c[1] - ec[1]).abs() + h[1] <= eh[1] + 1.5;
                 let smaller = h[0] + 2.0 < eh[0] || h[1] + 2.0 < eh[1];
                 if upright(eb) && inside && smaller {
                     lv = lv.max(self.level_of(e) + 1);
+                    under = Some(e);
                 }
             }
             if let Some(slot) = self.level.get_mut(m as usize) {
                 *slot = lv.min(MAX_LEVEL);
+            }
+            if let Some(slot) = self.under.get_mut(m as usize) {
+                *slot = under;
             }
         }
         for list in &mut self.by_level {
@@ -81,6 +90,21 @@ impl GlassStages {
         }
         for &m in order {
             self.by_level[self.level_of(m) as usize].push(m);
+        }
+    }
+
+    /// Desfoque leve: cada vidro aninhado passa a ler o borrão do que está logo atrás, e o canvas volta a
+    /// ser desenhado de uma vez, sem cópia.
+    pub(crate) fn rest(&mut self, layer: &mut GlassLayer) {
+        let GlassStages { level, under, by_level } = self;
+        let [base, nested @ ..] = by_level;
+        // Do nível 1 para cima: o de trás já está resolvido quando o da frente o consulta.
+        for m in nested.iter_mut().flat_map(|l| l.drain(..)) {
+            if let Some(u) = under[m as usize] {
+                layer.rest_on(m as usize, u as usize);
+            }
+            level[m as usize] = 0;
+            base.push(m);
         }
     }
 

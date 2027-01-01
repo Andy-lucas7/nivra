@@ -24,6 +24,8 @@ struct Inst {
     p3: vec4<f32>,      // opacidade, luz.x, luz.y, modo (0 placa, 1 glifo)
     tint: vec4<f32>,    // rgb do véu/borda; w = 1.0 se backdrop opaco (imagem/vídeo), 0.0 se 3D transparente
     pigment: vec4<f32>, // rgb + alpha do pigmento (só glifo)
+    lean: vec4<f32>,    // desfoque leve: distância e peso do meio da leitura direta, peso da pirâmide, leitura (0 = clássico)
+    under: vec4<f32>,   // x = 1 + índice do vidro logo atrás (só no desfoque leve)
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -75,11 +77,112 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+// Leitura direta da fonte com um desfoque fraco: 1, 4 ou 9 leituras (glass/lean.rs).
+fn soft_sharp(uv: vec2<f32>, offset: f32, center: f32) -> vec4<f32> {
+    let c = textureSampleLevel(sharp_tex, smp, uv, 0.0);
+    if (offset <= 0.001) {
+        return c;
+    }
+    let h = offset / vec2<f32>(textureDimensions(sharp_tex));
+    let g = vec2<f32>(h.x, -h.y);
+    let corner = textureSampleLevel(sharp_tex, smp, uv - h, 0.0) + textureSampleLevel(sharp_tex, smp, uv + h, 0.0)
+        + textureSampleLevel(sharp_tex, smp, uv - g, 0.0) + textureSampleLevel(sharp_tex, smp, uv + g, 0.0);
+    if (center <= 0.0) {
+        return corner * 0.25;
+    }
+    let w = (1.0 - center) * 0.5;
+    let x = vec2<f32>(h.x, 0.0);
+    let y = vec2<f32>(0.0, h.y);
+    let cross = textureSampleLevel(sharp_tex, smp, uv - x, 0.0) + textureSampleLevel(sharp_tex, smp, uv + x, 0.0)
+        + textureSampleLevel(sharp_tex, smp, uv - y, 0.0) + textureSampleLevel(sharp_tex, smp, uv + y, 0.0);
+    return c * (center * center) + cross * (center * w) + corner * (w * w);
+}
+
+// Amplia o borrão com B-spline cúbica em 4 leituras: sem quadriculado mesmo com poucos texels.
+fn spline_blur(uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(blur_tex));
+    let q = uv * size - 0.5;
+    let f = fract(q);
+    let i = q - f + 0.5;
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let g0 = w0 + w1;
+    let g1 = 1.0 - g0;
+    let lo = (i - 1.0 + w1 / g0) / size;
+    let hi = (i + 1.0 + f3 / 6.0 / g1) / size;
+    return (textureSampleLevel(blur_tex, smp, lo, 0.0) * g0.x + textureSampleLevel(blur_tex, smp, vec2<f32>(hi.x, lo.y), 0.0) * g1.x) * g0.y
+        + (textureSampleLevel(blur_tex, smp, vec2<f32>(lo.x, hi.y), 0.0) * g0.x + textureSampleLevel(blur_tex, smp, hi, 0.0) * g1.x) * g1.y;
+}
+
+fn sample_lean(inst: Inst, uv: vec2<f32>) -> vec4<f32> {
+    var c = vec4<f32>(0.0);
+    if (inst.lean.z < 1.0) {
+        c = soft_sharp(uv, inst.lean.x, inst.lean.y);
+    }
+    if (inst.lean.z > 0.0) {
+        var b: vec4<f32>;
+        if (inst.lean.w > 1.5) {
+            b = spline_blur(uv);
+        } else {
+            b = textureSampleLevel(blur_tex, smp, uv, 0.0);
+        }
+        c = mix(c, b, inst.lean.z);
+    }
+    return vec4<f32>(c.rgb, max(c.a, inst.tint.w));
+}
+
+// Brilho, contraste e saturação, sem mexer na cobertura.
+fn grade(inst: Inst, bg: vec4<f32>) -> vec4<f32> {
+    if (bg.a <= 0.001) {
+        return vec4<f32>(0.0);
+    }
+    var rgb = clamp(bg.rgb / bg.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    rgb = rgb * inst.p2.y;
+    rgb = (rgb - vec3<f32>(0.5)) * inst.p2.z + vec3<f32>(0.5);
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    rgb = clamp(mix(vec3<f32>(luma), rgb, inst.p2.w), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb * bg.a, bg.a);
+}
+
+fn veil(inst: Inst, c: vec4<f32>, diag: f32) -> vec4<f32> {
+    let frost = inst.p1.y;
+    if (frost <= 0.002) {
+        return c;
+    }
+    let amount = clamp(mix(frost * 1.18, frost * 0.82, diag), 0.0, 0.94);
+    return vec4<f32>(inst.tint.rgb * amount, amount) + c * (1.0 - amount);
+}
+
+// A cor que os vidros de trás dão ao borrão, do mais fundo ao mais próximo (até 3).
+fn through(first: u32, bg: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
+    var chain = array<u32, 3>(0u, 0u, 0u);
+    var n = 0u;
+    var next = first;
+    while (next > 0u && n < 3u) {
+        chain[n] = next - 1u;
+        next = u32(insts[next - 1u].under.x);
+        n++;
+    }
+    var c = bg;
+    while (n > 0u) {
+        n--;
+        let g = insts[chain[n]];
+        let uv = clamp((at - g.geo.xy) / max(g.geo.zw, vec2<f32>(1.0)) * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        c = mix(c, veil(g, grade(g, c), (uv.x + uv.y) * 0.5), g.p3.x);
+    }
+    return c;
+}
+
 fn sample_backdrop(inst: Inst, vp: vec2<f32>) -> vec4<f32> {
     let css_uv = vp / max(globals.viewport, vec2<f32>(1.0));
     let uv = inst.bg.xy + css_uv * (inst.bg.zw - inst.bg.xy);
     let eps = 0.0015 * (inst.bg.zw - inst.bg.xy);
     let tuv = clamp(uv, inst.bg.xy + eps, inst.bg.zw - eps);
+    if (inst.lean.w > 0.5) {
+        return sample_lean(inst, tuv);
+    }
     let opaque_bg = inst.tint.w >= 0.5;
     let blur_mix = inst.p0.x;
     var sharp = vec4<f32>(0.0);
@@ -116,13 +219,9 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let bevel_px = inst.p0.z;
     let radius_px = inst.p0.w;
     let chroma_px = inst.p1.x;
-    let frost = inst.p1.y;
     let noise_opacity = inst.p1.z;
     let specular = inst.p1.w;
     let border_opacity = inst.p2.x;
-    let brightness = inst.p2.y;
-    let contrast = inst.p2.z;
-    let saturation = inst.p2.w;
     let opacity = inst.p3.x;
     let light_dir = normalize(vec2<f32>(inst.p3.y, inst.p3.z));
     let glyph_mode = inst.p3.w > 0.5;
@@ -223,25 +322,18 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         bg = sample_backdrop(inst, vp + disp_vp);
     }
 
+    if (inst.under.x > 0.5) {
+        bg = through(u32(inst.under.x), bg, vp + disp_vp);
+    }
+
     // Transmissão óptica (brilho, contraste, saturação) preservando alpha pré-multiplicado:
     // áreas transparentes de cena 3D (bg.a == 0) permanecem transparentes em vez de virar preto.
-    var res = vec4<f32>(0.0);
-    if (bg.a > 0.001) {
-        var rgb = clamp(bg.rgb / bg.a, vec3<f32>(0.0), vec3<f32>(1.0));
-        rgb = rgb * brightness;
-        rgb = (rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);
-        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        rgb = clamp(mix(vec3<f32>(luma), rgb, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
-        res = vec4<f32>(rgb * bg.a, bg.a);
-    }
+    var res = grade(inst, bg);
 
     // Véu de tint (Porter-Duff src-over: 0% = cristal incolor, 80% = vidro leitoso/fumê).
     let uv01 = local_px / max(layer_size, vec2<f32>(1.0)) + vec2<f32>(0.5); // top-down
     let diag = clamp(uv01.x * 0.5 + uv01.y * 0.5, 0.0, 1.0);
-    if (frost > 0.002) {
-        let tint_amt = clamp(mix(frost * 1.18, frost * 0.82, diag), 0.0, 0.94);
-        res = vec4<f32>(inst.tint.rgb * tint_amt, tint_amt) + res * (1.0 - tint_amt);
-    }
+    res = veil(inst, res, diag);
 
     // Micro-grão fosco determinístico (escalado pela cobertura real do vidro).
     if (noise_opacity > 0.002 && res.a > 0.002) {
@@ -291,6 +383,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         }
         let ba = clamp(rim * border_opacity, 0.0, 0.85);
         res = vec4<f32>(inst.tint.rgb * ba, ba) + res * (1.0 - ba);
+    }
+
+    // Meio nível de 8 bits de grão fixo: o degradê do borrão não vira faixas.
+    if (inst.lean.w > 0.5) {
+        res = vec4<f32>(res.rgb + (hash12(in.pos.xy) - 0.5) / 255.0 * res.a, res.a);
     }
 
     let mask = clamp(alpha * opacity, 0.0, 1.0);

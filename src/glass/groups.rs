@@ -106,7 +106,39 @@ pub struct GlassDraw {
     pub glyph: Option<GlyphSource>,
 }
 
-/// Instância GPU (144 B). Layout idêntico ao `struct Inst` de `glass.wgsl`.
+impl GlassDraw {
+    /// Força do desfoque em texels da fonte.
+    pub(super) fn sigma(&self) -> f32 {
+        if self.params.blur_px.is_finite() && self.params.blur_px > MIN_BLUR_PX {
+            self.params.blur_px * self.backdrop.src_per_screen_px * SIGMA_PER_BLUR_PX
+        } else {
+            0.0
+        }
+    }
+
+    /// Parte do fundo que este vidro lê, em texels, contando o desvio da lente.
+    pub(super) fn source_area(&self, viewport: (u32, u32)) -> Area {
+        let (b, p, bg) = (self.basis, &self.params, &self.backdrop);
+        let bend = fin(p.refraction_px, 0.0).abs() * 2.2 + fin(p.chroma_px, 0.0).abs() * 4.0 + 3.0;
+        let (vw, vh) = (viewport.0.max(1) as f32, viewport.1.max(1) as f32);
+        let axis = |c: f32, e: f32, v: f32, uv: (f32, f32), size: u32| {
+            let (lo, hi) = ((c - e).clamp(0.0, v), (c + e).clamp(0.0, v));
+            if hi <= lo {
+                return (0, 0);
+            }
+            let at = |x: f32| (uv.0 + x / v * (uv.1 - uv.0)).clamp(0.0, 1.0) * size as f32;
+            let (a, b) = (at(lo), at(hi));
+            (a.min(b).floor() as u32, (a.max(b).ceil() as u32).min(size))
+        };
+        let ex = b[0].abs() * self.half[0] + b[2].abs() * self.half[1] + bend;
+        let ey = b[1].abs() * self.half[0] + b[3].abs() * self.half[1] + bend;
+        let (x0, x1) = axis(self.center[0], ex, vw, (bg.uv_rect[0], bg.uv_rect[2]), bg.size.0);
+        let (y0, y1) = axis(self.center[1], ey, vh, (bg.uv_rect[1], bg.uv_rect[3]), bg.size.1);
+        [x0, y0, x1, y1]
+    }
+}
+
+/// Instância GPU (176 B). Layout idêntico ao `struct Inst` de `glass.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct GlassInstance {
@@ -119,10 +151,14 @@ pub(super) struct GlassInstance {
     pub(super) p3: [f32; 4],
     pub(super) tint: [f32; 4],
     pub(super) pigment: [f32; 4],
+    /// Desfoque leve (ver `Plan::shader`); tudo zero no clássico.
+    pub(super) lean: [f32; 4],
+    /// x = 1 + índice do vidro logo atrás deste, no desfoque leve.
+    pub(super) under: [f32; 4],
 }
 
 impl GlassInstance {
-    pub(super) fn from_draw(d: &GlassDraw) -> Self {
+    pub(super) fn from_draw(d: &GlassDraw, lean: bool, under: u32) -> Self {
         let p = &d.params;
         let light = fin(p.light_angle_deg, 229.0).to_radians();
         let glyph = d.mode == GlassMode::Glyph;
@@ -171,6 +207,8 @@ impl GlassInstance {
                 fin(p.pigment[2], 1.0).clamp(0.0, 1.0),
                 fin(p.pigment[3], 0.0).clamp(0.0, 1.0),
             ],
+            lean: if lean { Plan::new(d.sigma()).shader() } else { [0.0; 4] },
+            under: [under as f32, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -193,6 +231,10 @@ pub(super) struct GroupKey {
     pub(super) glyph: u64,
 }
 
+/// Lente do vidro apoiado em outro: desvio por px de desfoque e largura da curva na menor metade.
+const REST_BEND: f32 = 0.6;
+const REST_BEVEL: f32 = 0.6;
+
 pub(super) const INITIAL_CAPACITY: usize = 16;
 
 /// Lista de vidros de uma saída (monitor). Criada por `GlassRenderer::create_layer`.
@@ -204,6 +246,9 @@ pub struct GlassLayer {
     pub(super) bind_group: wgpu::BindGroup,
     pub(super) draws: Vec<GlassDraw>,
     pub(super) groups: Vec<Option<GroupKey>>,
+    /// 1 + vidro logo atrás de cada um, no desfoque leve; 0 = nenhum.
+    pub(super) under: Vec<u32>,
+    pub(super) lean: bool,
     pub(super) gpu: Vec<GlassInstance>,
     /// Cópia das instâncias do último `flush`: base sem deriva para deltas de parallax/molas.
     pub(super) base_gpu: Vec<GlassInstance>,
@@ -218,6 +263,7 @@ impl GlassLayer {
         self.viewport = (width.max(1), height.max(1));
         self.draws.clear();
         self.groups.clear();
+        self.under.clear();
     }
 
     /// Volta as instâncias GPU ao estado do último `flush` (caminho rápido de bindings).
@@ -258,6 +304,7 @@ impl GlassLayer {
         let id = u32::try_from(self.draws.len()).unwrap_or(u32::MAX - 1);
         self.draws.push(draw);
         self.groups.push(None);
+        self.under.push(0);
         id
     }
 
@@ -297,6 +344,19 @@ impl GlassLayer {
         }
     }
 
+    /// Vidro sobre vidro no desfoque leve: `i` lê o mesmo borrão que o vidro `under`, já com a cor dele,
+    /// e desvia a luz um pouco. Nada é borrado de novo nem copiado.
+    pub(crate) fn rest_on(&mut self, i: usize, under: usize) {
+        let Some((backdrop, blur)) = self.draws.get(under).map(|d| (d.backdrop, d.params.blur_px)) else { return };
+        let (Some(d), Some(slot)) = (self.draws.get_mut(i), self.under.get_mut(i)) else { return };
+        d.backdrop = backdrop;
+        d.params.blur_px = d.params.blur_px.max(blur);
+        let short = d.half[0].min(d.half[1]);
+        d.params.bevel_px = d.params.bevel_px.max(short * REST_BEVEL);
+        d.params.refraction_px = d.params.refraction_px.max((d.params.blur_px * REST_BEND).min(short));
+        *slot = under as u32 + 1;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.draws.is_empty()
     }
@@ -307,7 +367,7 @@ impl GlassLayer {
         let d = self.draws.get(i)?;
         let b = &d.backdrop;
         Some(LookKey {
-            inst: GlassInstance::from_draw(d),
+            inst: GlassInstance::from_draw(d, self.lean, self.under.get(i).copied().unwrap_or(0)),
             blur: (d.params.blur_px * b.src_per_screen_px).to_bits(),
             backdrop: (b.texture, version, b.content_hash, b.size),
             glyph: d.glyph.as_ref().map(|g| (Arc::clone(&g.key), g.token, g.bevel_px.to_bits())),
@@ -341,6 +401,17 @@ impl PartialEq for LookKey {
     }
 }
 
+/// Como o vidro borra o que está atrás dele.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlurMode {
+    /// A tela inteira pela pirâmide, e o vidro dentro de vidro borra uma cópia do que já foi desenhado.
+    #[default]
+    Classic,
+    /// A estratégia segue a força, só na área dos vidros, e o vidro dentro de vidro lê o borrão do de
+    /// baixo com uma leve refração. O que estiver entre os dois some atrás do de cima.
+    Lean,
+}
+
 /// Contadores de depuração/aceite (blur em cache = `blur_passes` parado em frames estáticos).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GlassStats {
@@ -349,5 +420,7 @@ pub struct GlassStats {
     pub blur_passes: u64,
     /// Pixels desenhados por esses passes.
     pub blur_pixels: u64,
+    /// Leituras de textura feitas por esses passes.
+    pub blur_reads: u64,
     pub glyph_builds: u64,
 }

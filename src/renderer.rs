@@ -27,7 +27,7 @@ use crate::trace::span;
 use crate::compositor::{BlendKind, Canvas, Compositor2D, QuadInstance, QuadKind, TextureId};
 use crate::damage::{pixels, Damage};
 use crate::geom::IDENTITY;
-use crate::glass::{hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer, GlassStats, LookKey, SourceDamage};
+use crate::glass::{BlurMode, hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer, GlassStats, LookKey, SourceDamage};
 use crate::gpu::{FrameStatus, GpuContext, WindowSurface};
 use crate::images::ImageCache;
 use crate::painter::{Painter, TextTextures, Tools};
@@ -203,6 +203,22 @@ impl Renderer {
         self.glass.stats()
     }
 
+    /// Escolhe como o vidro borra. Ver [`BlurMode`].
+    pub fn set_blur_mode(&mut self, mode: BlurMode) {
+        if self.glass.set_blur_mode(self.gpu.device(), mode) {
+            if let Some(n) = self.nested.take() {
+                self.compositor.release_texture(n.snap.id);
+                self.compositor.release_texture(n.front.id);
+            }
+            self.scene.valid = false;
+        }
+    }
+
+    /// Bytes das texturas que o vidro usa: os borrões e, com vidro dentro de vidro, as cópias da tela.
+    pub fn glass_bytes(&self) -> u64 {
+        self.glass.blur_bytes() + self.nested.as_ref().map_or(0, |n| u64::from(n.size.0) * u64::from(n.size.1) * 8)
+    }
+
     /// Pincel da cena, com `k` px por unidade. O vidro daqui precisa que você diga o que ele borra
     /// (`p.backdrop = p.image_backdrop(..)`): a cena ainda não existe para borrar a si mesma.
     pub fn back(&mut self, k: f32) -> Painter<'_> {
@@ -294,6 +310,10 @@ impl Renderer {
 
         self.back_glass.measure(&self.layer, &self.back);
         self.front_glass.measure(&self.layer, &self.front);
+        if self.glass.blur_mode() == BlurMode::Lean {
+            self.back_glass.rest(&mut self.layer);
+            self.front_glass.rest(&mut self.layer);
+        }
         self.ensure_nested(size, self.back_glass.nested() || self.front_glass.nested());
         if let Some(n) = &self.nested {
             let snap = |tag: &str, level: u32| screen_backdrop(n.snap.id, size, hash_combine(hash_str(tag), u64::from(level)));

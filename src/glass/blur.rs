@@ -143,6 +143,43 @@ pub(super) fn plan_blur(blur_q: u16, src_w: u32, mip0_w: u32) -> (usize, f32) {
     (level, sigma.clamp(0.45, 4.2))
 }
 
+pub(super) fn blur_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nivra_glass_blur_layout"),
+        entries: &[
+            dynamic_uniform_entry(0),
+            texture_entry(1, wgpu::ShaderStages::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+pub(super) fn blur_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ring: &ParamRing, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("nivra_glass_blur_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ring.binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 pub(super) struct BlurPyramid {
     pub(super) down: wgpu::RenderPipeline,
     pub(super) gauss: wgpu::RenderPipeline,
@@ -161,19 +198,7 @@ pub(super) struct BlurPyramid {
 
 impl BlurPyramid {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nivra_glass_blur_layout"),
-            entries: &[
-                dynamic_uniform_entry(0),
-                texture_entry(1, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+        let layout = blur_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nivra_glass_blur_pipeline_layout"),
             bind_group_layouts: &[&layout],
@@ -230,24 +255,7 @@ impl BlurPyramid {
         ring: &ParamRing,
         view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("nivra_glass_blur_group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: ring.binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        })
+        blur_group(device, &self.layout, &self.sampler, ring, view)
     }
 
     /// Índice da pirâmide de fontes de tamanho `src`. Uma nova toma o lugar da que está há mais
@@ -279,6 +287,16 @@ impl BlurPyramid {
 
     pub(super) fn release(&mut self) {
         self.targets.clear();
+    }
+
+    /// Bytes das texturas em uso.
+    pub(super) fn bytes(&self) -> u64 {
+        let of = |z: (u32, u32)| u64::from(z.0) * u64::from(z.1) * 4;
+        let set = |t: &Targets| {
+            let levels: u64 = (0..MAX_LEVELS).map(|l| of(t.sizes[l]) * (u64::from(t.down[l].is_some()) + u64::from(t.horiz[l].is_some()))).sum();
+            levels + t.slots.iter().map(|s| of(s.size)).sum::<u64>()
+        };
+        self.targets.iter().map(set).sum()
     }
 
     pub(super) fn invalidate_content(&mut self, content_hash: u64) {
@@ -463,7 +481,9 @@ impl BlurPyramid {
                     &t.down[lvl].as_ref()?.tex.view,
                     area,
                 );
-                stats.blur_pixels += pixels(area.unwrap_or([0, 0, t.sizes[lvl].0, t.sizes[lvl].1]));
+                let n = pixels(area.unwrap_or([0, 0, t.sizes[lvl].0, t.sizes[lvl].1]));
+                stats.blur_pixels += n;
+                stats.blur_reads += n * 4;
                 stats.blur_passes += 1;
             }
             t.down_depth = t.down_depth.max(level + 1);
@@ -493,7 +513,9 @@ impl BlurPyramid {
             None => (None, None),
         };
         let whole = [0, 0, mip_size.0, mip_size.1];
-        stats.blur_pixels += pixels(area_h.unwrap_or(whole)) + pixels(area_v.unwrap_or(whole));
+        let n = pixels(area_h.unwrap_or(whole)) + pixels(area_v.unwrap_or(whole));
+        stats.blur_pixels += n;
+        stats.blur_reads += n * 15;
         record_area(
             encoder,
             "nivra_glass_gauss_h",

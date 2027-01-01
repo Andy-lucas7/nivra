@@ -335,6 +335,9 @@ mod blur;
 #[allow(unused_imports)]
 use blur::*;
 
+mod lean;
+use lean::*;
+
 mod glyph;
 #[allow(unused_imports)]
 use glyph::*;
@@ -348,6 +351,7 @@ pub use groups::*;
 pub struct GlassRenderer {
     ring: ParamRing,
     blur: BlurPyramid,
+    lean: Option<LeanBlur>,
     glyphs: GlyphMaps,
     sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
@@ -460,6 +464,7 @@ impl GlassRenderer {
         Self {
             ring: ParamRing::new(device),
             blur: BlurPyramid::new(device),
+            lean: None,
             glyphs: GlyphMaps::new(device),
             sampler: linear_clamp_sampler(device),
             pipeline,
@@ -479,7 +484,7 @@ impl GlassRenderer {
     /// Hibernação de VRAM: solta pirâmide, mapas de glifo e bind groups. Tudo é
     /// recriado sob demanda no próximo `prepare`.
     pub fn release(&mut self) {
-        self.blur.release();
+        self.release_blur();
         self.glyphs.entries.clear();
         self.groups.clear();
     }
@@ -491,9 +496,35 @@ impl GlassRenderer {
         }
         self.blur_enabled = enabled;
         if !enabled {
-            self.blur.release();
+            self.release_blur();
         }
         true
+    }
+
+    fn release_blur(&mut self) {
+        self.blur.release();
+        if let Some(l) = &mut self.lean {
+            l.release();
+        }
+    }
+
+    /// Troca o desfoque e solta o que o outro guardava. `true` se mudou (refazer o quadro).
+    pub fn set_blur_mode(&mut self, device: &wgpu::Device, mode: BlurMode) -> bool {
+        if self.blur_mode() == mode {
+            return false;
+        }
+        self.release_blur();
+        self.lean = (mode == BlurMode::Lean).then(|| LeanBlur::new(device));
+        true
+    }
+
+    pub fn blur_mode(&self) -> BlurMode {
+        if self.lean.is_some() { BlurMode::Lean } else { BlurMode::Classic }
+    }
+
+    /// Bytes das texturas de desfoque em uso.
+    pub fn blur_bytes(&self) -> u64 {
+        self.blur.bytes() + self.lean.as_ref().map_or(0, LeanBlur::bytes)
     }
 
     /// Qualidade atual (fração da resolução da saída): também dimensiona a captura do fundo.
@@ -516,6 +547,9 @@ impl GlassRenderer {
     /// Invalida resultados de blur de um backdrop que foi trocado/liberado.
     pub fn invalidate_backdrop(&mut self, content_hash: u64) {
         self.blur.invalidate_content(content_hash);
+        if let Some(l) = &mut self.lean {
+            l.invalidate_content(content_hash);
+        }
     }
 
     fn alloc_instances(
@@ -564,6 +598,8 @@ impl GlassRenderer {
             bind_group,
             draws: Vec::with_capacity(INITIAL_CAPACITY),
             groups: Vec::with_capacity(INITIAL_CAPACITY),
+            under: Vec::with_capacity(INITIAL_CAPACITY),
+            lean: false,
             gpu: Vec::with_capacity(INITIAL_CAPACITY),
             base_gpu: Vec::with_capacity(INITIAL_CAPACITY),
             moved: false,
@@ -579,8 +615,9 @@ impl GlassRenderer {
     /// Envia as instâncias de `layer` à GPU. Chamar só quando a lista foi refeita.
     pub fn flush(&self, layer: &mut GlassLayer, device: &wgpu::Device, queue: &wgpu::Queue) {
         layer.gpu.clear();
-        for draw in &layer.draws {
-            layer.gpu.push(GlassInstance::from_draw(draw));
+        layer.lean = self.lean.is_some() && self.blur_enabled;
+        for (draw, &under) in layer.draws.iter().zip(&layer.under) {
+            layer.gpu.push(GlassInstance::from_draw(draw, layer.lean, under));
         }
         if layer.gpu.len() > layer.capacity {
             let capacity = layer.gpu.len().next_power_of_two();
@@ -618,6 +655,9 @@ impl GlassRenderer {
     pub fn begin_prepare(&mut self) {
         self.ring.reset();
         self.blur.begin_frame();
+        if let Some(l) = &mut self.lean {
+            l.begin_frame();
+        }
         let last = self.frame;
         self.groups.retain(|_, g| g.1 >= last);
         self.frame += 1;
@@ -650,7 +690,7 @@ impl GlassRenderer {
             if index >= layer.draws.len() {
                 continue;
             }
-            self.prepare_one(device, queue, encoder, layer, index, frame_token, &backdrop, &mask);
+            self.prepare_one(device, queue, encoder, layer, markers, index, frame_token, &backdrop, &mask);
         }
     }
 
@@ -676,8 +716,9 @@ impl GlassRenderer {
         M: Fn(&str) -> Option<&'v wgpu::TextureView>,
     {
         self.begin_prepare();
+        let all: Vec<u32> = (0..layer.draws.len() as u32).collect();
         for index in 0..layer.draws.len() {
-            self.prepare_one(device, queue, encoder, layer, index, frame_token, &backdrop, &mask);
+            self.prepare_one(device, queue, encoder, layer, &all, index, frame_token, &backdrop, &mask);
         }
         self.finish_prepare();
     }
@@ -689,6 +730,7 @@ impl GlassRenderer {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         layer: &mut GlassLayer,
+        batch: &[u32],
         index: usize,
         frame_token: u64,
         backdrop: &B,
@@ -708,7 +750,29 @@ impl GlassRenderer {
 
         // Blur (px de tela → px da fonte).
         let mut blur_handle = None;
-        if self.blur_enabled && draw.params.blur_px > MIN_BLUR_PX {
+        let mut lean_blur = None;
+        if let Some(lean) = self.lean.as_mut().filter(|_| self.blur_enabled) {
+            let same = |d: &GlassDraw| (d.backdrop.texture, d.backdrop.content_hash, d.params.blur_px.to_bits()) == (draw.backdrop.texture, draw.backdrop.content_hash, draw.params.blur_px.to_bits());
+            let area = batch.iter().filter_map(|&m| layer.draws.get(m as usize)).filter(|d| same(d)).map(|d| d.source_area(layer.viewport)).filter(|a| a[2] > a[0] && a[3] > a[1]).reduce(join);
+            lean_blur = area.and_then(|area| {
+                lean.blur(
+                    device,
+                    queue,
+                    encoder,
+                    &mut self.ring,
+                    &mut self.stats,
+                    LeanRequest {
+                        src: BlurSource { view: sharp, id: source_id, width: draw.backdrop.size.0, height: draw.backdrop.size.1 },
+                        content_hash: draw.backdrop.content_hash,
+                        token: if draw.backdrop.live { frame_token } else { 0 },
+                        sigma: draw.sigma(),
+                        opaque: draw.backdrop.opaque,
+                        area,
+                        damage: self.blur.damage,
+                    },
+                )
+            });
+        } else if self.blur_enabled && draw.params.blur_px > MIN_BLUR_PX {
             let token = if draw.backdrop.live { frame_token } else { 0 };
             blur_handle = self.blur.blur(
                 device,
@@ -760,13 +824,17 @@ impl GlassRenderer {
         let key = GroupKey {
             tex_raw,
             tex_version: version,
-            blur: blur_handle.map_or(0, |h| h.uid),
+            blur: lean_blur.map_or(blur_handle.map_or(0, |h| h.uid), |l| l.1),
             glyph: glyph_uid,
         };
         if let Some(g) = self.groups.get_mut(&key) {
             g.1 = self.frame;
         } else {
-            let blur_view = blur_handle.and_then(|h| self.blur.view(h)).unwrap_or(sharp);
+            let blur_view = match (lean_blur, &self.lean) {
+                (Some((at, _)), Some(lean)) => lean.view(at),
+                _ => blur_handle.and_then(|h| self.blur.view(h)),
+            };
+            let blur_view = blur_view.unwrap_or(sharp);
             let glyph_view = if glyph_uid != 0 {
                 draw.glyph
                     .as_ref()

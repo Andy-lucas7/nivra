@@ -2,6 +2,7 @@
 
 mod comum;
 
+use nivra::glass::BlurMode;
 use nivra::compositor::{BlendKind, QuadInstance, TextureId};
 use nivra::{Font, GlassLook, Rect, Renderer};
 
@@ -81,10 +82,12 @@ impl Scene {
     }
 }
 
-fn compare(size: (u32, u32), frames: u32) {
+fn compare(size: (u32, u32), frames: u32, mode: BlurMode) {
     let (Some(mut a), Some(mut b)) = (comum::screen(size), comum::screen(size)) else { return };
     // O de comparação refaz a cena inteira em todo quadro.
     b.0.keep_busy = true;
+    a.0.set_blur_mode(mode);
+    b.0.set_blur_mode(mode);
     for r in [&mut a.0, &mut b.0] {
         for f in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf"] {
             r.text.register_font_file(std::path::Path::new(f));
@@ -115,10 +118,15 @@ fn compare(size: (u32, u32), frames: u32) {
 
 #[test]
 fn so_a_area_que_mudou_da_a_mesma_imagem() {
-    compare((641, 361), 300);
+    compare((641, 361), 300, BlurMode::Classic);
 }
 
 #[test]
 fn igual_tambem_em_tela_grande() {
-    compare((1921, 1081), 30);
+    compare((1921, 1081), 30, BlurMode::Classic);
+}
+
+#[test]
+fn desfoque_leve_tambem() {
+    compare((641, 361), 300, BlurMode::Lean);
 }
