@@ -340,11 +340,13 @@ impl Uploader {
     fn stage(&self, width: u32, height: u32, row: usize, rgba: &[u8]) -> Pixels {
         // Cada linha da cópia começa num múltiplo de 256 bytes.
         let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nivra_c2d_image"),
-            size: (stride * height as usize) as u64,
-            usage: wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
+        let buffer = crate::turn::outside_frame(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nivra_c2d_image"),
+                size: (stride * height as usize) as u64,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
         });
         {
             let mut out = buffer.slice(..).get_mapped_range_mut();
@@ -359,8 +361,13 @@ impl Uploader {
     /// Imagem com mips. O envio também é feito aqui: ele espera o driver e solta memória, e isso custava
     /// um quadro a quem desenha.
     pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
-        let device = &self.device;
+        // A cópia dos pixels é na memória já mapeada, sem trava nenhuma: pode cair em cima de um quadro.
         let pixels = self.pixels(width, height, rgba)?;
+        crate::turn::outside_frame(|| crate::trace::span("enviar imagem", || self.send(pixels, width, height)))
+    }
+
+    fn send(&self, pixels: Pixels, width: u32, height: u32) -> Option<ReadyTexture> {
+        let device = &self.device;
         let mips = 32 - width.max(height).leading_zeros();
         let texture = device.create_texture(&image_texture(width, height, mips));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_image") });
@@ -572,8 +579,9 @@ impl Compositor2D {
         })
     }
 
-    /// O conteúdo de `id` foi reescrito no lugar: quem o desenha precisa sair de novo.
-    pub(crate) fn touch(&mut self, id: TextureId) {
+    /// O conteúdo de `id` foi (ou será, antes do `present`) reescrito no lugar. Chame antes de
+    /// `Renderer::finish`, em todo quadro em que ele mudar: sem isso, a tela guardada não o redesenha.
+    pub fn touch(&mut self, id: TextureId) {
         let version = self.bump_version();
         if let Some(t) = self.textures.get_mut(id.0 as usize) {
             t.version = version;
@@ -966,6 +974,35 @@ impl Compositor2D {
         self.draw_batches(canvas, range.start.min(end)..end, &mut pass, &mut on_marker);
     }
 
+    /// Desenha em `view`, apagado em `area`, só os quads de `draws` (ver [`Canvas::between`]). O alvo pode
+    /// ser menor que o canvas: a cena encolhe junto.
+    pub(crate) fn render_picked(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, canvas: &Canvas, draws: &[Picked], area: Area) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nivra_c2d_between"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let [x0, y0, x1, y1] = area;
+        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        pass.set_pipeline(&self.erase);
+        pass.set_blend_constant(wgpu::Color::TRANSPARENT);
+        pass.draw(0..3, 0..1);
+        pass.set_bind_group(0, &canvas.bind_group, &[]);
+        for d in draws {
+            let Some(b) = canvas.batches.get(d.batch) else { continue };
+            let Some(group) = self.entry(b.tex).and_then(|t| t.bind_group.as_ref()) else { continue };
+            pass.set_pipeline(&self.pipelines[b.blend as usize]);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..4, d.start..d.end);
+        }
+    }
+
     /// Renderiza em `view` tudo que aparece **antes do primeiro marcador** (fundo, gradientes,
     /// imagem, vídeo, cena 3D e camadas abaixo do vidro) para servir de backdrop composto real
     /// do vidro óptico (sempre opaco e 1:1 com a viewport).
@@ -1004,6 +1041,36 @@ struct Batch {
     start: u32,
     end: u32,
     marker: u32,
+}
+
+/// Quads seguidos de um batch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Picked {
+    batch: usize,
+    start: u32,
+    end: u32,
+}
+
+/// Cor única (reta) que o quad põe em toda a `area` da tela: `Some` com alpha 0 quando é só o miolo
+/// vazio de um contorno.
+fn flat_over(q: &QuadInstance, blend: BlendKind, area: [f32; 4]) -> Option<[f32; 4]> {
+    let upright = q.basis[1] == 0.0 && q.basis[2] == 0.0 && q.basis[0] > 0.0 && q.basis[3] > 0.0;
+    let plain = q.mode[0] == QuadKind::Solid as u32 && q.mode[1] == GradientKind::None as u32 && q.mode[2] == 0 && blend == BlendKind::Normal;
+    if !upright || !plain {
+        return None;
+    }
+    let inside = |c: [f32; 2], h: [f32; 2], radius: f32, inset: f32| {
+        let r = radius.clamp(0.0, h[0].min(h[1]));
+        [[0, 1], [2, 1], [0, 3], [2, 3]].iter().all(|&[x, y]| {
+            let d = [(area[x] - c[0]).abs() - h[0] + r, (area[y] - c[1]).abs() - h[1] + r];
+            d[0].max(0.0).hypot(d[1].max(0.0)) + d[0].max(d[1]).min(0.0) - r <= -inset
+        })
+    };
+    let (kx, ky) = (q.basis[0], q.basis[3]);
+    let [cx, cy, hx, hy] = q.center_half;
+    let k = kx.max(ky);
+    let clipped = q.clip[2] >= 0.0 && !inside([q.clip[0], q.clip[1]], [q.clip[2], q.clip[3]], q.shape[3], 1.0);
+    (!clipped && inside([cx, cy], [hx * kx, hy * ky], q.shape[0] * k, q.shape[1] * k + 2.0)).then_some(q.color)
 }
 
 #[repr(C)]
@@ -1142,6 +1209,57 @@ impl Canvas {
     }
 
     /// Área dos quads que o último `flush` mudou (os vidros são de quem os guarda).
+    /// O que aparece na `area` da tela desenhado depois do marcador `first` e antes de `to`, para o vidro
+    /// `to` borrar. Acrescenta os quads a `draws` e devolve a identidade deles (0 = nenhum) e a cor chapada
+    /// (pré-multiplicada) que cobre a área toda entre `under` e o primeiro deles: um véu sobre o painel,
+    /// que não precisa ser borrado.
+    pub(crate) fn between(&self, first: u32, under: u32, to: u32, area: [f32; 4], draws: &mut Vec<Picked>) -> (u64, [f32; 4]) {
+        use crate::glass::{hash_bytes, hash_combine};
+        let (mut flat, mut hash) = ([0.0f32; 4], 0u64);
+        let (mut on, mut near) = (false, false);
+        let from = draws.len();
+        for (i, b) in self.batches.iter().enumerate() {
+            if b.marker != NO_MARKER {
+                on |= b.marker == first;
+                near |= b.marker == under;
+                if b.marker == to {
+                    break;
+                }
+                continue;
+            }
+            if !on {
+                continue;
+            }
+            for n in b.start..b.end {
+                let Some(q) = self.gpu_instances.get(n as usize) else { break };
+                let outside = |d: [f32; 4]| d[2] <= area[0] || d[3] <= area[1] || d[0] >= area[2] || d[1] >= area[3];
+                match quad_bounds(q) {
+                    Damage::None => continue,
+                    Damage::Part(d) if outside(d) => continue,
+                    _ => {}
+                }
+                match flat_over(q, b.blend, area) {
+                    Some(c) if c[3] <= 0.0 => continue,
+                    // O que fica sob um vidro do meio já entrou na cor dele.
+                    Some(_) if !near => continue,
+                    Some(c) if draws.len() == from => {
+                        let keep = 1.0 - c[3];
+                        flat = [c[0] * c[3] + flat[0] * keep, c[1] * c[3] + flat[1] * keep, c[2] * c[3] + flat[2] * keep, c[3] + flat[3] * keep];
+                        continue;
+                    }
+                    _ => {}
+                }
+                hash = hash_combine(hash_combine(hash, hash_bytes(bytemuck::bytes_of(q))), self.versions.get(i).copied().unwrap_or(0));
+                hash = hash_combine(hash, u64::from(b.tex.raw()) << 8 | b.blend as u64).max(1);
+                match draws[from..].last_mut() {
+                    Some(d) if d.batch == i && d.end == n => d.end = n + 1,
+                    _ => draws.push(Picked { batch: i, start: n, end: n + 1 }),
+                }
+            }
+        }
+        (hash, flat)
+    }
+
     pub(crate) fn damage(&self) -> Damage {
         self.damage
     }

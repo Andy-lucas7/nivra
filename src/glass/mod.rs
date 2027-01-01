@@ -27,7 +27,7 @@
 //! são reaproveitadas; bind groups em cache; só há alocação em resize, troca de asset ou texto novo);
 //! nenhum código de SO.
 
-use crate::damage::{scale_area, Area};
+use crate::damage::{even, pixels, scale_area, union, Area};
 use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
@@ -354,6 +354,8 @@ pub struct GlassRenderer {
     lean: Option<LeanBlur>,
     glyphs: GlyphMaps,
     sampler: wgpu::Sampler,
+    /// 1×1 transparente.
+    nothing: wgpu::TextureView,
     pipeline: wgpu::RenderPipeline,
     layer_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
@@ -401,6 +403,7 @@ impl GlassRenderer {
                 texture_entry(0, frag),
                 texture_entry(1, frag),
                 texture_entry(2, frag),
+                texture_entry(4, frag),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
                     visibility: frag,
@@ -467,6 +470,8 @@ impl GlassRenderer {
             lean: None,
             glyphs: GlyphMaps::new(device),
             sampler: linear_clamp_sampler(device),
+            // A wgpu zera toda textura que é lida sem ter sido escrita.
+            nothing: make_target(device, "nivra_glass_nothing", (1, 1), PYRAMID_FORMAT).view,
             pipeline,
             layer_layout,
             tex_layout,
@@ -616,7 +621,7 @@ impl GlassRenderer {
     pub fn flush(&self, layer: &mut GlassLayer, device: &wgpu::Device, queue: &wgpu::Queue) {
         layer.gpu.clear();
         layer.lean = self.lean.is_some() && self.blur_enabled;
-        for (draw, &under) in layer.draws.iter().zip(&layer.under) {
+        for (draw, under) in layer.draws.iter().zip(&layer.under) {
             layer.gpu.push(GlassInstance::from_draw(draw, layer.lean, under));
         }
         if layer.gpu.len() > layer.capacity {
@@ -642,6 +647,68 @@ impl GlassRenderer {
             queue.write_buffer(&layer.globals, 0, bytemuck::bytes_of(&globals));
             layer.last_viewport = layer.viewport;
         }
+    }
+
+    /// Mudando `area` no fundo (do tamanho da tela) do vidro `i`, os px de tela em que ele pode mudar.
+    /// `None`: nenhum.
+    pub(crate) fn seen_from(&self, layer: &GlassLayer, i: usize, area: Area) -> Option<Area> {
+        if pixels(area) == 0 {
+            return None;
+        }
+        let d = layer.draws.get(i)?;
+        let p = &d.params;
+        let size = d.backdrop.size;
+        let blurred = if self.blur_enabled && p.blur_px > MIN_BLUR_PX {
+            match &self.lean {
+                Some(_) => {
+                    let by = margin(d.sigma());
+                    [area[0].saturating_sub(by), area[1].saturating_sub(by), (area[2] + by).min(size.0), (area[3] + by).min(size.1)]
+                }
+                None => self.blur.reach((p.blur_px * d.backdrop.src_per_screen_px).max(0.5), size, area),
+            }
+        } else {
+            area
+        };
+        // A lente desloca a leitura em até `refração × 1,35`, com a normal passando de 1 por pouco, e a
+        // dispersão estica isso em até 45 %.
+        let lens = (p.refraction_px.abs() * 3.0 + p.chroma_px.abs() * 5.0).ceil().min(size.0.max(size.1) as f32) as u32 + 2;
+        let edge = [size.0.div_ceil(500), size.1.div_ceil(500)];
+        Some([
+            blurred[0].saturating_sub(lens + edge[0]),
+            blurred[1].saturating_sub(lens + edge[1]),
+            (blurred[2] + lens + edge[0]).min(size.0),
+            (blurred[3] + lens + edge[1]).min(size.1),
+        ])
+    }
+
+    /// Borra o que há entre o vidro `i` e o de trás. Se o borrão de antes não serve mais, `draw(alvo, área)`
+    /// desenha isso em metade da resolução e só essa área é borrada. Entre `begin_prepare` e o
+    /// `prepare_markers` do vidro.
+    pub(crate) fn prepare_between(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, layer: &mut GlassLayer, i: usize, format: wgpu::TextureFormat, draw: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, Area)) {
+        let (Some(lean), Some(d), Some(under)) = (self.lean.as_mut(), layer.draws.get(i), layer.under.get_mut(i)) else { return };
+        under.blur = None;
+        if !self.blur_enabled || under.content == 0 {
+            return;
+        }
+        let screen = layer.viewport;
+        let half = (screen.0.div_ceil(2), screen.1.div_ceil(2));
+        let seen = GlassBackdrop { size: half, uv_rect: [0.0, 0.0, 1.0, 1.0], ..d.backdrop };
+        let area = GlassDraw { backdrop: seen, glyph: None, ..*d }.source_area(screen);
+        if pixels(area) == 0 {
+            return;
+        }
+        let content = hash_combine(hash_str("nivra.between"), i as u64);
+        let token = area.iter().fold(under.content, |h, &v| hash_combine(h, u64::from(v)));
+        let (view, id, size) = lean.veil(device, format, screen);
+        under.blur = lean.ready(size, content, token, under.sigma, area);
+        if under.blur.is_some() {
+            return;
+        }
+        let by = margin(under.sigma);
+        let drawn = even([area[0].saturating_sub(by), area[1].saturating_sub(by), (area[2] + by).min(size.0), (area[3] + by).min(size.1)], size);
+        draw(encoder, &view, drawn);
+        let src = BlurSource { view: &view, id, width: size.0, height: size.1 };
+        under.blur = lean.blur(device, queue, encoder, &mut self.ring, &mut self.stats, LeanRequest { src, content_hash: content, token, sigma: under.sigma, opaque: false, area, damage: None });
     }
 
     /// Diz o que mudou num fundo que passou de `from` para `to`: os borrões dele são refeitos só ali.
@@ -753,7 +820,7 @@ impl GlassRenderer {
         let mut lean_blur = None;
         if let Some(lean) = self.lean.as_mut().filter(|_| self.blur_enabled) {
             let same = |d: &GlassDraw| (d.backdrop.texture, d.backdrop.content_hash, d.params.blur_px.to_bits()) == (draw.backdrop.texture, draw.backdrop.content_hash, draw.params.blur_px.to_bits());
-            let area = batch.iter().filter_map(|&m| layer.draws.get(m as usize)).filter(|d| same(d)).map(|d| d.source_area(layer.viewport)).filter(|a| a[2] > a[0] && a[3] > a[1]).reduce(join);
+            let area = batch.iter().filter_map(|&m| layer.draws.get(m as usize)).filter(|d| same(d)).map(|d| d.source_area(layer.viewport)).filter(|a| a[2] > a[0] && a[3] > a[1]).reduce(union);
             lean_blur = area.and_then(|area| {
                 lean.blur(
                     device,
@@ -821,10 +888,12 @@ impl GlassRenderer {
             glyph_uid = uid;
         }
 
+        let between = layer.under.get(index).and_then(|u| u.blur);
         let key = GroupKey {
             tex_raw,
             tex_version: version,
             blur: lean_blur.map_or(blur_handle.map_or(0, |h| h.uid), |l| l.1),
+            between: between.map_or(0, |b| b.1),
             glyph: glyph_uid,
         };
         if let Some(g) = self.groups.get_mut(&key) {
@@ -835,6 +904,7 @@ impl GlassRenderer {
                 _ => blur_handle.and_then(|h| self.blur.view(h)),
             };
             let blur_view = blur_view.unwrap_or(sharp);
+            let between_view = between.and_then(|(at, _)| self.lean.as_ref()?.view(at)).unwrap_or(&self.nothing);
             let glyph_view = if glyph_uid != 0 {
                 draw.glyph
                     .as_ref()
@@ -858,6 +928,10 @@ impl GlassRenderer {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(glyph_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(between_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,

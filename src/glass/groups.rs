@@ -1,7 +1,7 @@
 //! API pública do vidro: parâmetros, backdrop e a lista de vidros por saída.
 
 #[allow(unused_imports)]
-use crate::damage::Damage;
+use crate::damage::{Area, Damage};
 use super::*;
 
 // ───────────────────────── API pública: parâmetros e lista ─────────────────────────
@@ -138,7 +138,7 @@ impl GlassDraw {
     }
 }
 
-/// Instância GPU (176 B). Layout idêntico ao `struct Inst` de `glass.wgsl`.
+/// Instância GPU (192 B). Layout idêntico ao `struct Inst` de `glass.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct GlassInstance {
@@ -153,12 +153,14 @@ pub(super) struct GlassInstance {
     pub(super) pigment: [f32; 4],
     /// Desfoque leve (ver `Plan::shader`); tudo zero no clássico.
     pub(super) lean: [f32; 4],
-    /// x = 1 + índice do vidro logo atrás deste, no desfoque leve.
+    /// x = 1 + índice do vidro logo atrás deste, no desfoque leve; y = leitura do que há entre os dois.
     pub(super) under: [f32; 4],
+    /// Cor chapada entre os dois, pré-multiplicada.
+    pub(super) flat: [f32; 4],
 }
 
 impl GlassInstance {
-    pub(super) fn from_draw(d: &GlassDraw, lean: bool, under: u32) -> Self {
+    pub(super) fn from_draw(d: &GlassDraw, lean: bool, under: &Under) -> Self {
         let p = &d.params;
         let light = fin(p.light_angle_deg, 229.0).to_radians();
         let glyph = d.mode == GlassMode::Glyph;
@@ -208,7 +210,8 @@ impl GlassInstance {
                 fin(p.pigment[3], 0.0).clamp(0.0, 1.0),
             ],
             lean: if lean { Plan::new(d.sigma()).shader() } else { [0.0; 4] },
-            under: [under as f32, 0.0, 0.0, 0.0],
+            under: [under.plate as f32, if under.content != 0 { Plan::new(under.sigma).shader()[3] } else { 0.0 }, 0.0, 0.0],
+            flat: under.flat,
         }
     }
 }
@@ -227,8 +230,24 @@ pub(super) struct GroupKey {
     pub(super) tex_version: u64,
     /// Identidade da textura do blur; 0 = sem blur.
     pub(super) blur: u64,
+    /// O que há entre ele e o vidro de trás; 0 = nada.
+    pub(super) between: u64,
     /// uid do mapa de glifo; 0 = nenhum.
     pub(super) glyph: u64,
+}
+
+/// O que há atrás de um vidro apoiado em outro.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Under {
+    /// 1 + índice do vidro logo atrás; 0 = nenhum.
+    pub(super) plate: u32,
+    /// Identidade do que foi desenhado entre os dois; 0 = nada.
+    pub(super) content: u64,
+    /// Força com que isso é borrado, em texels de metade da tela.
+    pub(super) sigma: f32,
+    pub(super) flat: [f32; 4],
+    /// O borrão disso neste quadro.
+    pub(super) blur: Option<((usize, usize), u64)>,
 }
 
 /// Lente do vidro apoiado em outro: desvio por px de desfoque e largura da curva na menor metade.
@@ -246,8 +265,8 @@ pub struct GlassLayer {
     pub(super) bind_group: wgpu::BindGroup,
     pub(super) draws: Vec<GlassDraw>,
     pub(super) groups: Vec<Option<GroupKey>>,
-    /// 1 + vidro logo atrás de cada um, no desfoque leve; 0 = nenhum.
-    pub(super) under: Vec<u32>,
+    /// O que há logo atrás de cada vidro, no desfoque leve.
+    pub(super) under: Vec<Under>,
     pub(super) lean: bool,
     pub(super) gpu: Vec<GlassInstance>,
     /// Cópia das instâncias do último `flush`: base sem deriva para deltas de parallax/molas.
@@ -304,7 +323,7 @@ impl GlassLayer {
         let id = u32::try_from(self.draws.len()).unwrap_or(u32::MAX - 1);
         self.draws.push(draw);
         self.groups.push(None);
-        self.under.push(0);
+        self.under.push(Under::default());
         id
     }
 
@@ -332,6 +351,12 @@ impl GlassLayer {
         self.draws.get(i).map(|d| (d.center, d.half, d.basis))
     }
 
+    /// Px que o vidro `i` cobre num alvo de `size`, com folga.
+    pub(crate) fn area(&self, i: usize, size: (u32, u32)) -> Option<Area> {
+        let key = self.look(i, 0)?;
+        Some(key.bounds().area(size).unwrap_or([0, 0, size.0, size.1]))
+    }
+
     /// Textura de fundo do vidro `i`.
     pub fn backdrop_of(&self, i: usize) -> Option<TextureId> {
         self.draws.get(i).map(|d| d.backdrop.texture)
@@ -344,17 +369,28 @@ impl GlassLayer {
         }
     }
 
-    /// Vidro sobre vidro no desfoque leve: `i` lê o mesmo borrão que o vidro `under`, já com a cor dele,
-    /// e desvia a luz um pouco. Nada é borrado de novo nem copiado.
-    pub(crate) fn rest_on(&mut self, i: usize, under: usize) {
-        let Some((backdrop, blur)) = self.draws.get(under).map(|d| (d.backdrop, d.params.blur_px)) else { return };
-        let (Some(d), Some(slot)) = (self.draws.get_mut(i), self.under.get_mut(i)) else { return };
+    /// Vidro sobre vidro no desfoque leve: `i` soma o desfoque dele ao do vidro `under` (borrar o borrado
+    /// é somar as variâncias), já com a cor do de trás, e desvia a luz um pouco. Nada é copiado.
+    /// Devolve o σ próprio dele em px de tela e a área que ele cobre, para achar o que há entre os dois.
+    pub(crate) fn rest_on(&mut self, i: usize, under: usize) -> Option<(f32, [f32; 4])> {
+        let (backdrop, blur) = self.draws.get(under).map(|d| (d.backdrop, d.params.blur_px))?;
+        let (d, slot) = (self.draws.get_mut(i)?, self.under.get_mut(i)?);
+        let own = fin(d.params.blur_px, 0.0).max(0.0);
         d.backdrop = backdrop;
-        d.params.blur_px = d.params.blur_px.max(blur);
+        d.params.blur_px = own.hypot(fin(blur, 0.0));
         let short = d.half[0].min(d.half[1]);
         d.params.bevel_px = d.params.bevel_px.max(short * REST_BEVEL);
-        d.params.refraction_px = d.params.refraction_px.max((d.params.blur_px * REST_BEND).min(short));
-        *slot = under as u32 + 1;
+        d.params.refraction_px = d.params.refraction_px.max((own * REST_BEND).min(short));
+        slot.plate = under as u32 + 1;
+        slot.sigma = (own * SIGMA_PER_BLUR_PX * 0.5).max(PYRAMID_SIGMA);
+        let reach = [d.half[0] + 1.0, d.half[1] + 1.0];
+        Some((slot.sigma * 2.0, [d.center[0] - reach[0], d.center[1] - reach[1], d.center[0] + reach[0], d.center[1] + reach[1]]))
+    }
+
+    pub(crate) fn set_between(&mut self, i: usize, content: u64, flat: [f32; 4]) {
+        if let Some(u) = self.under.get_mut(i) {
+            (u.content, u.flat) = (content, flat);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -367,9 +403,10 @@ impl GlassLayer {
         let d = self.draws.get(i)?;
         let b = &d.backdrop;
         Some(LookKey {
-            inst: GlassInstance::from_draw(d, self.lean, self.under.get(i).copied().unwrap_or(0)),
+            inst: GlassInstance::from_draw(d, self.lean, self.under.get(i).unwrap_or(&Under::default())),
             blur: (d.params.blur_px * b.src_per_screen_px).to_bits(),
             backdrop: (b.texture, version, b.content_hash, b.size),
+            between: self.under.get(i).map_or(0, |u| u.content),
             glyph: d.glyph.as_ref().map(|g| (Arc::clone(&g.key), g.token, g.bevel_px.to_bits())),
         })
     }
@@ -381,6 +418,8 @@ pub struct LookKey {
     inst: GlassInstance,
     blur: u32,
     backdrop: (TextureId, u64, u64, (u32, u32)),
+    /// Identidade do que há entre ele e o vidro de trás.
+    between: u64,
     glyph: Option<(Arc<str>, u64, u32)>,
 }
 
@@ -397,7 +436,7 @@ impl LookKey {
 
 impl PartialEq for LookKey {
     fn eq(&self, o: &Self) -> bool {
-        bytemuck::bytes_of(&self.inst) == bytemuck::bytes_of(&o.inst) && self.blur == o.blur && self.backdrop == o.backdrop && self.glyph == o.glyph
+        bytemuck::bytes_of(&self.inst) == bytemuck::bytes_of(&o.inst) && self.blur == o.blur && self.backdrop == o.backdrop && self.glyph == o.glyph && self.between == o.between
     }
 }
 
@@ -407,8 +446,8 @@ pub enum BlurMode {
     /// A tela inteira pela pirâmide, e o vidro dentro de vidro borra uma cópia do que já foi desenhado.
     #[default]
     Classic,
-    /// A estratégia segue a força, só na área dos vidros, e o vidro dentro de vidro lê o borrão do de
-    /// baixo com uma leve refração. O que estiver entre os dois some atrás do de cima.
+    /// A estratégia segue a força, só na área dos vidros, e o vidro dentro de vidro soma o
+    /// desfoque dele ao do de baixo, com uma leve refração. O que passa entre os dois é borrado à parte, só ali.
     Lean,
 }
 

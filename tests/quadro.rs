@@ -424,3 +424,36 @@ fn imagem_assada_aparece() {
         assert!(got.abs_diff(want) <= 1, "{:?}", &px[at..at + 4]);
     }
 }
+
+#[test]
+fn imagem_fora_da_tela_sai_e_a_da_tela_fica() {
+    let Some((mut r, mut surface, _)) = comum::screen((64, 64)) else { return };
+    let dir = std::env::temp_dir().join(format!("nivra-solta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<_> = (0..5u8)
+        .map(|i| {
+            let f = dir.join(format!("{i}.png"));
+            image::RgbaImage::from_pixel(64, 64, image::Rgba([i * 40, 0, 0, 255])).save(&f).unwrap();
+            f
+        })
+        .collect();
+    let mut frame = |r: &mut nivra::Renderer, show: &[std::path::PathBuf]| {
+        r.begin((64, 64));
+        let ready = show.iter().filter(|f| r.back(1.0).image(f).is_some()).count();
+        r.finish();
+        r.present(&mut surface, [0.0; 4]);
+        ready
+    };
+    let t = std::time::Instant::now();
+    while frame(&mut r, &files) < files.len() {
+        assert!(t.elapsed().as_secs() < 20, "imagens não carregaram");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let all = r.images.bytes();
+    let began = std::time::Instant::now();
+    assert_eq!(frame(&mut r, &files[..1]), 1);
+    while r.images.release_unused(began, 0, &mut r.compositor) {}
+    assert_eq!(r.images.bytes(), all / 5, "só a da tela fica");
+    assert_eq!(frame(&mut r, &files[..1]), 1, "a da tela não precisa carregar de novo");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -134,3 +134,37 @@ fn reaproveitado_sai_igual_ao_do_zero() {
         }
     }
 }
+
+/// Vidro dentro de vidro: a mesma cara do clássico, com véu no painel e coisas passando atrás do botão.
+#[test]
+fn botao_de_vidro_borra_o_que_passa_atras() {
+    let Some((mut r, mut s, out)) = comum::screen(SIZE) else { return };
+    let plate = |blur| GlassLook { blur, saturation: 1.3, ..Default::default() };
+    let mut shot = |mode, inner: f32, y: f32| {
+        r.set_blur_mode(mode);
+        r.begin(SIZE);
+        scene(&mut r, 0.0);
+        let mut p = r.front(1.0);
+        let (panel, button) = (Rect::new(40.0, 20.0, 430.0, 280.0), Rect::new(130.0, 100.0, 240.0, 100.0));
+        p.glass_plate(10, panel, 20.0, plate(20.0));
+        p.rect(11, panel, 20.0, [0.05, 0.05, 0.1, 0.45]);
+        p.stroke(12, panel, 20.0, 2.0, [1.0, 1.0, 1.0, 0.5]);
+        p.rect(13, Rect::new(200.0, y, 90.0, 24.0), 6.0, [1.0; 4]);
+        if inner > 0.0 {
+            p.glass_plate(14, button, 14.0, plate(inner));
+        }
+        r.finish();
+        r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+        let img = out.lock().unwrap().clone();
+        // Só o miolo do botão: na borda o novo desvia a luz de propósito.
+        (135..165).flat_map(|y| (180..320).flat_map(move |x| (0..3).map(move |c| (y * 512 + x) * 4 + c))).map(|i| f32::from(img[i])).collect::<Vec<_>>()
+    };
+    let off = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / a.len() as f32).sqrt();
+    for inner in [8.0, 16.0, 30.0] {
+        for y in [30.0, 78.0, 120.0, 150.0] {
+            let (old, new, none) = (shot(BlurMode::Classic, inner, y), shot(BlurMode::Lean, inner, y), shot(BlurMode::Lean, 0.0, y));
+            println!("botão {inner}, faixa em {y}: diferença {:.1}, sem botão {:.1}", off(&old, &new), off(&old, &none));
+            assert!(off(&old, &new) < 9.0);
+        }
+    }
+}

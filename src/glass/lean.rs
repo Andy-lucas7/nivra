@@ -15,7 +15,7 @@
 //! Só a parte da fonte que algum vidro mostra é borrada.
 
 use super::*;
-use crate::damage::pixels;
+use crate::damage::{intersect, union};
 
 /// 10 bits por cor nos mesmos 4 bytes: degradês escuros sem faixas. Só para fundo opaco.
 const OPAQUE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
@@ -29,6 +29,24 @@ const INLINE_MAX: f32 = 1.1;
 const UP_FROM: usize = 3;
 /// Resultados guardados entre quadros, por fonte.
 const SLOTS: usize = 4;
+
+/// Quadros sem uso até soltar a textura do que fica entre dois vidros.
+const VEIL_IDLE_FRAMES: u32 = 240;
+/// Menor σ, em texels, que sai inteiro da pirâmide.
+pub(super) const PYRAMID_SIGMA: f32 = 1.45;
+
+/// Textura do que fica entre dois vidros.
+struct Veil {
+    tex: Tex,
+    size: (u32, u32),
+    id: u64,
+    idle: u32,
+}
+
+/// O que lê, em volta de uma área, o borrão de força `sigma` (px da fonte).
+pub(super) fn margin(sigma: f32) -> u32 {
+    14 << Plan::new(sigma).level
+}
 
 /// O que fazer para uma força de desfoque.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,15 +199,6 @@ fn grow(a: Area, by: u32, max: (u32, u32)) -> Area {
     [a[0].saturating_sub(by), a[1].saturating_sub(by), (a[2] + by).min(max.0), (a[3] + by).min(max.1)]
 }
 
-fn overlap(a: Area, b: Area) -> Area {
-    let (x0, y0) = (a[0].max(b[0]), a[1].max(b[1]));
-    [x0, y0, a[2].min(b[2]).max(x0), a[3].min(b[3]).max(y0)]
-}
-
-pub(super) fn join(a: Area, b: Area) -> Area {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
-}
-
 struct Pipelines {
     four: wgpu::RenderPipeline,
     nine: wgpu::RenderPipeline,
@@ -205,6 +214,7 @@ pub(super) struct LeanBlur {
     sampler: wgpu::Sampler,
     opaque: Option<Pipelines>,
     clear: Option<Pipelines>,
+    veil: Option<Veil>,
     sets: Vec<Set>,
     clock: u64,
     frame_floor: u64,
@@ -262,12 +272,15 @@ impl LeanBlur {
             sampler: linear_clamp_sampler(device),
             opaque: None,
             clear: None,
+            veil: None,
             sets: Vec::new(),
             clock: 1,
             frame_floor: 1,
             next_uid: 1,
         };
+        // Já aqui: no meio de uma animação, compilar custaria um engasgo.
         this.opaque = Some(this.pipelines(device, OPAQUE_FORMAT));
+        this.clear = Some(this.pipelines(device, PYRAMID_FORMAT));
         this
     }
 
@@ -279,6 +292,10 @@ impl LeanBlur {
     pub(super) fn begin_frame(&mut self) {
         let last = self.frame_floor;
         self.frame_floor = self.clock + 1;
+        if let Some(v) = self.veil.as_mut() {
+            v.idle += 1;
+        }
+        self.veil.take_if(|v| v.idle > VEIL_IDLE_FRAMES);
         if self.sets.len() > SIZE_SETS {
             self.sets.retain(|s| s.used >= last);
         }
@@ -292,6 +309,7 @@ impl LeanBlur {
 
     pub(super) fn release(&mut self) {
         self.sets.clear();
+        self.veil = None;
     }
 
     pub(super) fn invalidate_content(&mut self, content: u64) {
@@ -315,7 +333,7 @@ impl LeanBlur {
             let levels: u64 = (0..LEVELS).map(|l| of(l) * (u64::from(s.down[l].is_some()) + s.scratch[l].iter().flatten().count() as u64)).sum();
             levels + s.slots.iter().map(|x| u64::from(x.size.0) * u64::from(x.size.1) * 4).sum::<u64>()
         };
-        self.sets.iter().map(set).sum()
+        self.sets.iter().map(set).sum::<u64>() + self.veil.as_ref().map_or(0, |v| u64::from(v.size.0) * u64::from(v.size.1) * 4)
     }
 
     pub(super) fn view(&self, (set, slot): (usize, usize)) -> Option<&wgpu::TextureView> {
@@ -364,6 +382,32 @@ impl LeanBlur {
         }
     }
 
+    /// Onde desenhar o que está entre dois vidros, em metade da resolução, e a identidade da textura.
+    pub(super) fn veil(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, screen: (u32, u32)) -> (wgpu::TextureView, u64, (u32, u32)) {
+        let size = size_at(screen, 1);
+        if self.veil.as_ref().is_none_or(|v| v.size != size) {
+            let tex = make_target(device, "nivra_glass_between", size, format);
+            self.veil = Some(Veil { tex, size, id: self.next_uid | LEAN_UID, idle: 0 });
+            self.next_uid += 1;
+        }
+        let Some(v) = self.veil.as_mut() else { unreachable!() };
+        v.idle = 0;
+        (v.tex.view.clone(), v.id, size)
+    }
+
+    /// O borrão pedido, se ele já está pronto.
+    pub(super) fn ready(&mut self, src: (u32, u32), content: u64, token: u64, sigma: f32, area: Area) -> Option<((usize, usize), u64)> {
+        let plan = Plan::new(sigma);
+        let code = plan.rest.to_bits() ^ plan.level as u32;
+        self.clock += 1;
+        let now = self.clock;
+        let (i, s) = self.sets.iter_mut().enumerate().find(|(_, s)| s.src == src && !s.opaque)?;
+        let same = |x: &Slot| x.key.is_some_and(|k| (k.0, k.2, k.3) == (content, token, code)) && holds(x.area, area);
+        let (j, x) = s.slots.iter_mut().enumerate().find(|(_, x)| same(x))?;
+        (s.used, x.stamp) = (now, now);
+        Some(((i, j), x.uid))
+    }
+
     /// Garante o borrão pedido e devolve onde ele está e a identidade da textura. `None`: o vidro lê a
     /// fonte direto ou os recursos do quadro acabaram.
     #[allow(clippy::too_many_arguments)]
@@ -377,9 +421,6 @@ impl LeanBlur {
         // No máximo 4 reduções, 2 passes de linha e a ampliação.
         if ring.remaining() < 7 {
             return None;
-        }
-        if !req.opaque && self.clear.is_none() {
-            self.clear = Some(self.pipelines(device, PYRAMID_FORMAT));
         }
         let index = self.set_for(src, req.opaque);
         self.clock += 1;
@@ -427,12 +468,12 @@ impl LeanBlur {
         };
         let need = grow(area, reach, src);
         if !holds(s.chain_area, need) {
-            s.chain_area = if pixels(s.chain_area) == 0 { need } else { join(s.chain_area, need) };
+            s.chain_area = union(s.chain_area, need);
             (s.ready, s.stale) = ([false; LEVELS], [false; LEVELS]);
         }
         // Saída a refazer, em px da fonte.
         let redo = match (before, damage) {
-            (Some(_), Some(d)) => overlap(grow(d.area, reach + (4 << level), src), area),
+            (Some(_), Some(d)) => intersect(grow(d.area, reach + (4 << level), src), area),
             _ => area,
         };
 
@@ -495,7 +536,7 @@ impl LeanBlur {
                 continue;
             }
             let part = match damage {
-                Some(d) if s.stale[l] => overlap(grow(d.area, 4 << l, src), s.chain_area),
+                Some(d) if s.stale[l] => intersect(grow(d.area, 4 << l, src), s.chain_area),
                 _ => s.chain_area,
             };
             // Reduzir lê até 4 texels de cima em volta: a folga de `scale_area` cobre.

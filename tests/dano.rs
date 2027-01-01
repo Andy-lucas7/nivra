@@ -24,13 +24,18 @@ struct Scene {
     count: u32,
     glass: Vec<(f32, bool)>,
     plate: f32,
+    /// Painel de vidro com botões de vidro dentro.
+    panel: bool,
+    /// Mais um vidro dentro do botão.
+    deep: bool,
+    dot: [f32; 2],
 }
 
 impl Scene {
     fn change(&mut self, d: &mut Dice) {
         let n = self.cards.len();
         let card = &mut self.cards[(d.roll() * n as f32) as usize % n];
-        match (d.roll() * 7.0) as u32 {
+        match (d.roll() * if self.panel { 16.0 } else { 7.0 }) as u32 {
             0 => card[0] = d.roll() * 1.3 - 0.15,
             1 => card[1] = d.roll() * 1.3 - 0.15,
             2 => card[2] = d.roll(),
@@ -40,7 +45,10 @@ impl Scene {
                 let g = (d.roll() * self.glass.len() as f32) as usize % self.glass.len();
                 self.glass[g].1 = !self.glass[g].1;
             }
-            _ => self.plate = d.roll(),
+            6 => self.plate = d.roll(),
+            7 => self.deep = d.roll() > 0.7,
+            8 => self.panel = d.roll() > 0.1,
+            _ => self.dot = [d.roll(), d.roll()],
         }
     }
 
@@ -78,11 +86,26 @@ impl Scene {
                 p.glass_plate(10, r, 12.0, GlassLook { blur, saturation: 1.4, ..Default::default() });
             }
         }
+        if self.panel {
+            let panel = Rect::new(w * 0.2, h * 0.15, w * 0.6, h * 0.7);
+            p.glass_plate(20, panel, 24.0, GlassLook { blur: 28.0, veil: 0.3, ..Default::default() });
+            let dot = |r: Rect, k: f32| Rect::new(r.x + self.dot[0] * r.w, r.y + self.dot[1] * r.h, 14.0 * k, 9.0 * k);
+            p.rect(21, dot(panel, 1.0), 3.0, [1.0, 0.8, 0.1, 1.0]);
+            p.text(21, "painel", &format!("painel {}", self.count), Font::new("DejaVu Sans", 20.0, 700), [panel.x + 20.0, panel.y + 30.0], [1.0; 4]);
+            for (i, blur) in [0.5, 3.0, 8.0, 20.0, 44.0].into_iter().enumerate() {
+                let b = Rect::new(panel.x + panel.w * (0.04 + 0.19 * i as f32), panel.y + panel.h * 0.3, panel.w * 0.16, panel.h * 0.3);
+                p.glass_plate(22, b, 10.0, GlassLook { blur, refraction: i as f32 * 4.0, bevel: 9.0, specular: 0.4, border: 0.3, ..Default::default() });
+                if self.deep && i == 3 {
+                    p.glass_plate(24, b.inset(8.0), 6.0, GlassLook { blur: 5.0, ..Default::default() });
+                }
+            }
+            p.rect(25, dot(panel, 0.6), 2.0, [0.2, 1.0, 1.0, 1.0]);
+        }
         r.finish();
     }
 }
 
-fn compare(size: (u32, u32), frames: u32, mode: BlurMode) {
+fn compare(size: (u32, u32), frames: u32, panel: bool, mode: BlurMode) {
     let (Some(mut a), Some(mut b)) = (comum::screen(size), comum::screen(size)) else { return };
     // O de comparação refaz a cena inteira em todo quadro.
     b.0.keep_busy = true;
@@ -99,6 +122,9 @@ fn compare(size: (u32, u32), frames: u32, mode: BlurMode) {
         count: 0,
         glass: [1.0, 4.0, 9.0, 24.0, 60.0, 150.0].map(|b| (b, true)).to_vec(),
         plate: 0.1,
+        panel,
+        deep: false,
+        dot: [0.5; 2],
     };
     for frame in 0..frames {
         scene.change(&mut dice);
@@ -113,20 +139,38 @@ fn compare(size: (u32, u32), frames: u32, mode: BlurMode) {
     let share = |part: u64, whole: u64| part as f64 * 100.0 / whole as f64;
     let (cena, blur) = (share(a.0.scene_pixels(), b.0.scene_pixels()), share(a.0.glass_stats().blur_pixels, b.0.glass_stats().blur_pixels));
     eprintln!("{size:?}: cena {cena:.0}% dos pixels, blur {blur:.0}%");
+    if panel {
+        // No leve, o de comparação desenha direto na tela.
+        let whole = b.0.nested_pixels().max(u64::from(size.0 * size.1) * u64::from(frames));
+        let frente = share(a.0.nested_pixels(), whole);
+        eprintln!("  com vidro dentro de vidro: frente {frente:.0}%");
+        assert!(frente < 80.0, "a frente foi quase toda refeita: {frente:.0}%");
+        return;
+    }
     assert!(cena < 60.0 && blur < 80.0, "quase nada foi reaproveitado: cena {cena:.0}%, blur {blur:.0}%");
 }
 
 #[test]
 fn so_a_area_que_mudou_da_a_mesma_imagem() {
-    compare((641, 361), 300, BlurMode::Classic);
+    compare((641, 361), 300, false, BlurMode::Classic);
+}
+
+#[test]
+fn igual_com_vidro_dentro_de_vidro() {
+    compare((1281, 721), 500, true, BlurMode::Classic);
 }
 
 #[test]
 fn igual_tambem_em_tela_grande() {
-    compare((1921, 1081), 30, BlurMode::Classic);
+    compare((1921, 1081), 30, false, BlurMode::Classic);
 }
 
 #[test]
 fn desfoque_leve_tambem() {
-    compare((641, 361), 300, BlurMode::Lean);
+    compare((641, 361), 300, false, BlurMode::Lean);
+}
+
+#[test]
+fn desfoque_leve_com_vidro_dentro_de_vidro() {
+    compare((1281, 721), 400, true, BlurMode::Lean);
 }

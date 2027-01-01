@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 use crate::bake::{BackdropBlur, Baked, Baker, Recipe, SourceImage, BAKED};
 use crate::compositor::{Compositor2D, ReadyTexture, TextureId, Uploader};
@@ -119,6 +120,7 @@ struct Loaded {
     size: (u32, u32),
     /// Último pedido (`ImageCache::tick`).
     used: u64,
+    seen: Instant,
 }
 
 impl Loaded {
@@ -274,7 +276,7 @@ pub(crate) fn release_after(queue: &wgpu::Queue, memory: impl Send + 'static) {
     queue.on_submitted_work_done(move || {
         pool().push(Job {
             run: Box::new(move || {
-                drop(memory);
+                crate::turn::outside_frame(|| drop(memory));
                 false
             }),
             waiter: None,
@@ -289,13 +291,15 @@ impl Pool {
     }
 }
 
-/// Teto padrão de memória das imagens: 16 telas cheias da saída (127 MB em 1080p), entre 96 e
-/// 384 MB. Acima dele as menos usadas recentemente saem.
+/// Teto padrão de memória das imagens: 10 telas cheias da saída (79 MB em 1080p), entre 64 e 256 MB.
+/// Acima dele as menos usadas recentemente saem.
 fn auto_budget((w, h): (u32, u32)) -> u64 {
-    (u64::from(w) * u64::from(h) * 4 * 16).clamp(96 << 20, 384 << 20)
+    (u64::from(w) * u64::from(h) * 4 * 10).clamp(64 << 20, 256 << 20)
 }
 /// Nada pedido nos últimos pedidos (≈ vários quadros) é solto: ainda pode estar na tela.
 const KEEP_RECENT: u64 = 6000;
+/// Texturas soltas por chamada de [`ImageCache::release_unused`]: soltar muitas juntas atrasa o quadro.
+const UNUSED_PER_CALL: usize = 3;
 /// Imagens esperando que ficam guardadas mesmo sem ninguém pedir (rolagem que vai e volta).
 const PENDING_IDLE: usize = 12;
 
@@ -346,6 +350,7 @@ impl ImageCache {
             let want = need.level(img.full);
             if let Some((level, l)) = img.best(want).and_then(|l| Some((l, img.levels[l].as_mut()?))) {
                 l.used = tick;
+                l.seen = Instant::now();
                 let entry = ImageEntry { id: l.id, w: img.full.0, h: img.full.1, tex: l.size };
                 if level <= want {
                     return Some(entry);
@@ -382,7 +387,7 @@ impl ImageCache {
         let t0 = std::time::Instant::now();
         let loaded = ready.map(|img| {
             let id = crate::trace::span("subir imagem", || compositor.adopt(device, img.texture));
-            (img.full, img.level, Loaded { id, size: img.size, used: tick })
+            (img.full, img.level, Loaded { id, size: img.size, used: tick, seen: Instant::now() })
         });
         self.uploads += 1;
         self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
@@ -459,7 +464,9 @@ impl ImageCache {
         let (args, device, queue) = (args.to_string(), device.clone(), queue.clone());
         let (rx, owner) = enqueue(&self.completed, move || {
             let mut recipe = recipe.lock().unwrap_or_else(|e| e.into_inner());
-            crate::gpu::survives(|| baker.bake(recipe.as_mut(), &args, source.as_ref(), &device, &queue)).flatten()
+            crate::turn::outside_frame(|| {
+                crate::trace::span("desenhar assada", || crate::gpu::survives(|| baker.bake(recipe.as_mut(), &args, source.as_ref(), &device, &queue)).flatten())
+            })
         });
         self.baking.insert(key, Baking { rx, asked: self.tick, _owner: owner });
         None
@@ -484,7 +491,7 @@ impl ImageCache {
         let (id, w, h) = crate::trace::span("subir assada", || baked.adopt(compositor, device));
         self.uploads += 1;
         self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
-        Some(self.keep(key, (w, h), 0, Loaded { id, size: (w, h), used: self.tick }, compositor))
+        Some(self.keep(key, (w, h), 0, Loaded { id, size: (w, h), used: self.tick, seen: Instant::now() }, compositor))
     }
 
     /// Captura de tela (RGBA opaco) desfocada na GPU, para servir de fundo. A textura devolvida é
@@ -516,14 +523,39 @@ impl ImageCache {
             if self.bytes <= budget {
                 break;
             }
-            let Some(img) = self.loaded.get_mut(&key) else { continue };
-            if let Some(l) = img.levels[level].take() {
-                self.bytes = self.bytes.saturating_sub(l.bytes());
-                compositor.release_texture(l.id);
+            self.drop_level(&key, level, compositor);
+        }
+    }
+
+    /// Solta aos poucos as imagens que ninguém pede desde `before`, das mais antigas para as mais novas,
+    /// até restarem `keep` bytes. Chame de tempos em tempos, com um instante anterior ao começo do
+    /// último quadro de cada janela: o que está na tela foi pedido depois dele e fica. `true` = ainda
+    /// há o que soltar.
+    pub fn release_unused(&mut self, before: Instant, keep: u64, compositor: &mut Compositor2D) -> bool {
+        for _ in 0..UNUSED_PER_CALL {
+            if self.bytes <= keep {
+                return false;
             }
-            if img.levels.iter().all(Option::is_none) {
-                self.loaded.remove(&key);
-            }
+            let old = self
+                .loaded
+                .iter()
+                .flat_map(|(key, img)| img.levels.iter().enumerate().filter_map(move |(level, l)| Some((l.as_ref()?.seen, key, level))))
+                .min_by_key(|o| o.0)
+                .filter(|o| o.0 < before);
+            let Some((key, level)) = old.map(|(_, key, level)| (key.clone(), level)) else { return false };
+            self.drop_level(&key, level, compositor);
+        }
+        self.bytes > keep
+    }
+
+    fn drop_level(&mut self, key: &str, level: usize, compositor: &mut Compositor2D) {
+        let Some(img) = self.loaded.get_mut(key) else { return };
+        if let Some(l) = img.levels[level].take() {
+            self.bytes = self.bytes.saturating_sub(l.bytes());
+            compositor.release_texture(l.id);
+        }
+        if img.levels.iter().all(Option::is_none) {
+            self.loaded.remove(key);
         }
     }
 

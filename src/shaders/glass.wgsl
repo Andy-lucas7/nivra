@@ -25,7 +25,8 @@ struct Inst {
     tint: vec4<f32>,    // rgb do véu/borda; w = 1.0 se backdrop opaco (imagem/vídeo), 0.0 se 3D transparente
     pigment: vec4<f32>, // rgb + alpha do pigmento (só glifo)
     lean: vec4<f32>,    // desfoque leve: distância e peso do meio da leitura direta, peso da pirâmide, leitura (0 = clássico)
-    under: vec4<f32>,   // x = 1 + índice do vidro logo atrás (só no desfoque leve)
+    under: vec4<f32>,   // x = 1 + índice do vidro logo atrás (só no desfoque leve), y = leitura do que há entre os dois (0 = nada)
+    flat_color: vec4<f32>, // cor chapada entre os dois, pré-multiplicada
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -35,6 +36,8 @@ struct Inst {
 @group(1) @binding(1) var blur_tex: texture_2d<f32>;
 @group(1) @binding(2) var glyph_tex: texture_2d<f32>;
 @group(1) @binding(3) var smp: sampler;
+// O que foi desenhado entre este vidro e o de trás, já borrado e pré-multiplicado.
+@group(1) @binding(4) var between_tex: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -99,8 +102,8 @@ fn soft_sharp(uv: vec2<f32>, offset: f32, center: f32) -> vec4<f32> {
 }
 
 // Amplia o borrão com B-spline cúbica em 4 leituras: sem quadriculado mesmo com poucos texels.
-fn spline_blur(uv: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(blur_tex));
+fn spline_blur(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(tex));
     let q = uv * size - 0.5;
     let f = fract(q);
     let i = q - f + 0.5;
@@ -112,8 +115,8 @@ fn spline_blur(uv: vec2<f32>) -> vec4<f32> {
     let g1 = 1.0 - g0;
     let lo = (i - 1.0 + w1 / g0) / size;
     let hi = (i + 1.0 + f3 / 6.0 / g1) / size;
-    return (textureSampleLevel(blur_tex, smp, lo, 0.0) * g0.x + textureSampleLevel(blur_tex, smp, vec2<f32>(hi.x, lo.y), 0.0) * g1.x) * g0.y
-        + (textureSampleLevel(blur_tex, smp, vec2<f32>(lo.x, hi.y), 0.0) * g0.x + textureSampleLevel(blur_tex, smp, hi, 0.0) * g1.x) * g1.y;
+    return (textureSampleLevel(tex, smp, lo, 0.0) * g0.x + textureSampleLevel(tex, smp, vec2<f32>(hi.x, lo.y), 0.0) * g1.x) * g0.y
+        + (textureSampleLevel(tex, smp, vec2<f32>(lo.x, hi.y), 0.0) * g0.x + textureSampleLevel(tex, smp, hi, 0.0) * g1.x) * g1.y;
 }
 
 fn sample_lean(inst: Inst, uv: vec2<f32>) -> vec4<f32> {
@@ -124,7 +127,7 @@ fn sample_lean(inst: Inst, uv: vec2<f32>) -> vec4<f32> {
     if (inst.lean.z > 0.0) {
         var b: vec4<f32>;
         if (inst.lean.w > 1.5) {
-            b = spline_blur(uv);
+            b = spline_blur(blur_tex, uv);
         } else {
             b = textureSampleLevel(blur_tex, smp, uv, 0.0);
         }
@@ -166,10 +169,14 @@ fn through(first: u32, bg: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
         n++;
     }
     var c = bg;
+    // De trás para a frente: a cor do vidro e depois o véu chapado que foi desenhado sobre ele.
     while (n > 0u) {
         n--;
         let g = insts[chain[n]];
         let uv = clamp((at - g.geo.xy) / max(g.geo.zw, vec2<f32>(1.0)) * 0.5 + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        if (g.under.x > 0.5) {
+            c = g.flat_color + c * (1.0 - g.flat_color.a);
+        }
         c = mix(c, veil(g, grade(g, c), (uv.x + uv.y) * 0.5), g.p3.x);
     }
     return c;
@@ -323,7 +330,19 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
 
     if (inst.under.x > 0.5) {
-        bg = through(u32(inst.under.x), bg, vp + disp_vp);
+        let at = vp + disp_vp;
+        bg = through(u32(inst.under.x), bg, at);
+        bg = inst.flat_color + bg * (1.0 - inst.flat_color.a);
+        if (inst.under.y > 0.5) {
+            let uv = at / globals.viewport;
+            var c: vec4<f32>;
+            if (inst.under.y > 1.5) {
+                c = spline_blur(between_tex, uv);
+            } else {
+                c = textureSampleLevel(between_tex, smp, uv, 0.0);
+            }
+            bg = c + bg * (1.0 - c.a);
+        }
     }
 
     // Transmissão óptica (brilho, contraste, saturação) preservando alpha pré-multiplicado:
