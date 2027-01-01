@@ -572,8 +572,9 @@ impl Compositor2D {
         })
     }
 
-    /// O conteúdo de `id` foi reescrito no lugar: quem o desenha precisa sair de novo.
-    pub(crate) fn touch(&mut self, id: TextureId) {
+    /// O conteúdo de `id` foi (ou será, antes do `present`) reescrito no lugar. Chame antes de
+    /// `Renderer::finish`, em todo quadro em que ele mudar: sem isso, a tela guardada não o redesenha.
+    pub fn touch(&mut self, id: TextureId) {
         let version = self.bump_version();
         if let Some(t) = self.textures.get_mut(id.0 as usize) {
             t.version = version;

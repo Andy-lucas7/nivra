@@ -3,7 +3,6 @@
 
 #[allow(unused_imports)]
 use super::*;
-use crate::damage::pixels;
 
 // ───────────────────────── Pirâmide de blur ─────────────────────────
 
@@ -141,6 +140,11 @@ pub(super) fn plan_blur(blur_q: u16, src_w: u32, mip0_w: u32) -> (usize, f32) {
         sigma *= 0.5;
     }
     (level, sigma.clamp(0.45, 4.2))
+}
+
+/// Alcance do borrão de um nível, em texels dele: a descida mais os 7 da Gaussiana.
+fn vertical_reach(level: usize) -> u32 {
+    2 * (level as u32 + 1) + 7
 }
 
 pub(super) struct BlurPyramid {
@@ -295,6 +299,15 @@ impl BlurPyramid {
                 t.down_stale = 0;
             }
         }
+    }
+
+    /// Px da fonte em que um borrão de `blur_px` muda quando ela muda em `area`.
+    pub(super) fn reach(&self, blur_px: f32, src: (u32, u32), area: Area) -> Area {
+        let sizes = mip_sizes(src, self.res_scale);
+        let (level, _) = plan_blur(quantize_blur(blur_px), src.0, sizes[0].0);
+        let near = vertical_reach(level);
+        // De volta à fonte, mais o texel vizinho que a ampliação bilinear mistura.
+        scale_area(scale_area(area, src, sizes[level], [near; 2]), sizes[level], src, [1 << (level + 2); 2])
     }
 
     pub(super) fn view(&self, handle: BlurHandle) -> Option<&wgpu::TextureView> {
@@ -486,7 +499,7 @@ impl BlurPyramid {
         };
         let off_h = ring.push(queue, &params_h)?;
         // O passe vertical lê 7 linhas para cada lado do horizontal, que por isso refaz mais delas.
-        let near = 2 * (level as u32 + 1) + 7;
+        let near = vertical_reach(level);
         let edge = 3 + mip_size.1.div_ceil(1000);
         let (area_h, area_v) = match before {
             Some(_) => (part(mip_size, [near, near + 8 + edge]), part(mip_size, [near, near])),

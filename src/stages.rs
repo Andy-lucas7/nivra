@@ -5,6 +5,7 @@
 //! o contém por baixo). [`GlassStages::render`] desenha o canvas em trechos: a cada nível novo,
 //! copia o que já está pronto e prepara o blur daquele nível contra a cópia.
 
+use crate::damage::{even, intersect, union, Area};
 use crate::compositor::{Canvas, Compositor2D, TextureId};
 use crate::glass::{GlassBackdrop, GlassLayer, GlassRenderer};
 
@@ -27,8 +28,11 @@ pub struct StageTarget<'a> {
     pub snapshot: &'a wgpu::Texture,
     pub size: (u32, u32),
     pub clear: [f32; 4],
-    /// Só estes pixels (`[x0, y0, x1, y1)`), sobre o que o alvo já tem. Não vale com vidro aninhado.
+    /// Só estes pixels (`[x0, y0, x1, y1)`), sobre o que o alvo já tem. Com vidro aninhado, só vale
+    /// com um nível: com mais, a cópia guarda o conteúdo de outro.
     pub area: Option<[u32; 4]>,
+    /// O pedaço da cópia que mudou, dentro de `area`.
+    pub copied: Option<[u32; 4]>,
 }
 
 /// O que o blur precisa para rodar neste quadro.
@@ -101,6 +105,24 @@ impl GlassStages {
         self.by_level.iter().skip(1).any(|l| !l.is_empty())
     }
 
+    /// Com a cena mudada em `scene` e a frente em `front`, o que muda no alvo da frente: `(copiado,
+    /// total)`. O segundo soma os vidros que borram ou refratam uma dessas áreas. `None`: refazer tudo.
+    pub(crate) fn spread(&self, glass: &GlassRenderer, layer: &GlassLayer, size: (u32, u32), scene: Area, front: Area) -> Option<(Area, Area)> {
+        if self.by_level[2..].iter().any(|l| !l.is_empty()) {
+            return None;
+        }
+        let through = |from: Area, level: usize, mut all: Area| {
+            for &m in &self.by_level[level] {
+                if let (Some(plate), Some(seen)) = (layer.area(m as usize, size), glass.seen_from(layer, m as usize, from)) {
+                    all = union(all, intersect(plate, seen));
+                }
+            }
+            all
+        };
+        let copied = even(through(scene, 0, union(scene, front)), size);
+        Some((copied, even(through(copied, 1, copied), size)))
+    }
+
     /// Prepara o blur dos vidros que ficam direto sobre o fundo. Entre
     /// `GlassRenderer::begin_prepare` e `finish_prepare`.
     pub fn prepare_base<'v, B>(&self, glass: &mut GlassRenderer, layer: &mut GlassLayer, encoder: &mut wgpu::CommandEncoder, gpu: StageGpu<'_>, backdrop: &B)
@@ -132,13 +154,17 @@ impl GlassStages {
         for (cut, level) in cuts {
             {
                 let (g, l) = (&*glass, &*layer);
-                compositor.render_range_with(encoder, target.view, clear.take(), canvas, start..cut, |pass, m| g.draw(l, pass, m));
+                compositor.render_area(encoder, target.view, clear.take(), canvas, start..cut, target.area, |pass, m| g.draw(l, pass, m));
             }
-            encoder.copy_texture_to_texture(
-                target.texture.as_image_copy(),
-                target.snapshot.as_image_copy(),
-                wgpu::Extent3d { width: target.size.0, height: target.size.1, depth_or_array_layers: 1 },
-            );
+            let [x0, y0, x1, y1] = target.copied.unwrap_or([0, 0, target.size.0, target.size.1]);
+            let at = |texture| wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: x0, y: y0, z: 0 }, ..wgpu::Texture::as_image_copy(texture) };
+            if x1 > x0 && y1 > y0 {
+                encoder.copy_texture_to_texture(
+                    at(target.texture),
+                    at(target.snapshot),
+                    wgpu::Extent3d { width: x1 - x0, height: y1 - y0, depth_or_array_layers: 1 },
+                );
+            }
             for l in (prepared + 1)..=level {
                 if let Some(list) = self.by_level.get(l as usize) {
                     glass.prepare_markers(gpu.device, gpu.queue, encoder, layer, list, gpu.frame_token, backdrop, |_| None);

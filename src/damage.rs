@@ -48,6 +48,25 @@ pub(crate) fn pixels(a: Area) -> u64 {
     u64::from(a[2].saturating_sub(a[0])) * u64::from(a[3].saturating_sub(a[1]))
 }
 
+/// O menor retângulo com os dois. Um vazio não conta.
+pub(crate) fn union(a: Area, b: Area) -> Area {
+    match (pixels(a), pixels(b)) {
+        (0, _) => b,
+        (_, 0) => a,
+        _ => [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])],
+    }
+}
+
+pub(crate) fn intersect(a: Area, b: Area) -> Area {
+    let i = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    if i[0] < i[2] && i[1] < i[3] { i } else { [0; 4] }
+}
+
+/// Cresce até blocos de 2×2 px (ver [`Damage::area`]).
+pub(crate) fn even(a: Area, size: (u32, u32)) -> Area {
+    [a[0] & !1, a[1] & !1, a[2].next_multiple_of(2).min(size.0), a[3].next_multiple_of(2).min(size.1)]
+}
+
 /// A mesma área numa textura de tamanho `to`, com `reach` texels de folga além do arredondamento e
 /// da borda que os shaders do blur não leem (`uv` preso entre 0,001 e 0,999).
 pub(crate) fn scale_area(a: Area, from: (u32, u32), to: (u32, u32), reach: [u32; 2]) -> Area {

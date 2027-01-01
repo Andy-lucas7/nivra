@@ -53,6 +53,8 @@ pub struct Renderer {
     scene: SceneCache,
     /// O mesmo para a frente: é o que diz se o blur do vidro dentro de vidro ainda vale.
     front_cache: SceneCache,
+    /// As texturas de [`Nested`] têm o quadro anterior inteiro; o valor é o `frame_token` do blur dele.
+    front_drawn: Option<u64>,
     /// Redesenha a cena em todo quadro, mesmo parada. Serve para não deixar uma GPU integrada baixar
     /// o clock entre uma animação e outra.
     pub keep_busy: bool,
@@ -79,6 +81,13 @@ struct Nested {
 
 /// Identidade da cena como fundo de vidro.
 const SCENE: &str = "nivra.scene";
+/// Idem para a cópia da frente, por nível.
+const SNAP_FRONT: &str = "nivra.snap.front";
+
+fn snapshot_hash(tag: &str, level: u32) -> u64 {
+    hash_combine(hash_str(tag), u64::from(level))
+}
+
 /// Quadros sem vidro aninhado até soltar as texturas dele.
 const NESTED_IDLE_FRAMES: u32 = 240;
 /// De quantos em quantos quadros os textos fora de uso são soltos.
@@ -151,6 +160,7 @@ impl Renderer {
             frame_token: 0,
             scene: SceneCache::default(),
             front_cache: SceneCache::default(),
+            front_drawn: None,
             keep_busy: false,
             compositor,
             gpu,
@@ -296,9 +306,9 @@ impl Renderer {
         self.front_glass.measure(&self.layer, &self.front);
         self.ensure_nested(size, self.back_glass.nested() || self.front_glass.nested());
         if let Some(n) = &self.nested {
-            let snap = |tag: &str, level: u32| screen_backdrop(n.snap.id, size, hash_combine(hash_str(tag), u64::from(level)));
+            let snap = |tag: &str, level: u32| screen_backdrop(n.snap.id, size, snapshot_hash(tag, level));
             self.back_glass.set_backdrops(&mut self.layer, |l| snap("nivra.snap.back", l));
-            self.front_glass.set_backdrops(&mut self.layer, |l| snap("nivra.snap.front", l));
+            self.front_glass.set_backdrops(&mut self.layer, |l| snap(SNAP_FRONT, l));
             if self.front_glass.nested() {
                 self.blit.begin(size.0, size.1);
                 full(n.front.id, &mut self.blit);
@@ -329,6 +339,11 @@ impl Renderer {
         self.scene.pixels
     }
 
+    /// O mesmo para a frente, quando há vidro dentro de vidro.
+    pub fn nested_pixels(&self) -> u64 {
+        self.front_cache.pixels
+    }
+
     /// Espera a vez do próximo quadro de `surface`. Ver [`WindowSurface::wait_frame`].
     pub fn wait_frame(&self, surface: &mut WindowSurface) {
         surface.wait_frame(&self.gpu);
@@ -340,7 +355,7 @@ impl Renderer {
         let Some(t) = &self.targets else { return FrameStatus::Retry };
         let gpu = StageGpu { device: self.gpu.device(), queue: self.gpu.queue(), frame_token: self.frame_token };
         let (compositor, glass, layer, cache) = (&self.compositor, &mut self.glass, &mut self.layer, &mut self.scene);
-        let front_token = self.front_cache.token;
+        let (front_cache, front_drawn) = (&mut self.front_cache, &mut self.front_drawn);
         let nested = self.nested.as_ref();
         let scene_version = compositor.texture_version(t.scene.id);
         let snap = nested.map(|n| (n.snap.id, &n.snap.view, compositor.texture_version(n.snap.id)));
@@ -355,12 +370,13 @@ impl Renderer {
         };
         // Sem vidro aninhado a cópia nunca é feita: a própria cena ocupa o lugar no descritor.
         let snapshot = nested.map_or(&t.scene.texture, |n| &n.snap.texture);
-        let to = StageTarget { texture: &t.scene.texture, view: &t.scene.view, snapshot, size: t.size, clear, area: None };
+        let to = StageTarget { texture: &t.scene.texture, view: &t.scene.view, snapshot, size: t.size, clear, area: None, copied: None };
         surface.render_with(&self.gpu, |encoder, view| {
             glass.begin_prepare();
             // 1) Cena numa textura, se ela mudou.
             let whole = !cache.valid || cache.clear != clear;
             let area = if whole { None } else { cache.damage.area(t.size) };
+            let same_clear = cache.clear == clear;
             glass.set_damage(None);
             if area.is_none_or(|a| pixels(a) > 0) {
                 self.back_glass.prepare_base(glass, layer, encoder, gpu, &backdrop);
@@ -376,14 +392,30 @@ impl Renderer {
             self.front_glass.prepare_base(glass, layer, encoder, StageGpu { frame_token: cache.token, ..gpu }, &backdrop);
             match nested {
                 Some(n) if self.front_glass.nested() => {
-                    let to = StageTarget { texture: &n.front.texture, view: &n.front.view, ..to };
-                    // Só refaz o blur de dentro se a cena ou a frente mudaram.
-                    let token = hash_combine(cache.token, front_token);
+                    // Só refaz o blur de dentro se a cena ou a frente mudaram, e só onde.
+                    let token = hash_combine(cache.token, front_cache.token);
+                    let parts = match (*front_drawn, area, front_cache.damage.area(t.size)) {
+                        (Some(_), Some(scene), Some(front)) if same_clear => self.front_glass.spread(glass, layer, t.size, scene, front),
+                        _ => None,
+                    };
+                    let from = *front_drawn;
+                    glass.set_damage(parts.zip(from).map(|((area, _), from)| SourceDamage { content_hash: snapshot_hash(SNAP_FRONT, 1), from, to: token, area }));
+                    let to = StageTarget {
+                        texture: &n.front.texture,
+                        view: &n.front.view,
+                        // Sem nada a refazer, o passe ainda roda num canto: mantém vivos os borrões em uso.
+                        area: parts.map(|(_, all)| if pixels(all) == 0 { [0, 0, t.size.0.min(2), t.size.1.min(2)] } else { all }),
+                        copied: parts.map(|(copied, _)| copied),
+                        ..to
+                    };
+                    front_cache.pixels += to.area.map_or(u64::from(t.size.0) * u64::from(t.size.1), pixels);
                     self.front_glass.render(compositor, glass, layer, encoder, StageGpu { frame_token: token, ..gpu }, &self.front, to, &backdrop);
+                    (*front_drawn, front_cache.damage) = (Some(token), Damage::None);
                     glass.finish_prepare();
                     compositor.render(encoder, view, clear, &self.blit);
                 }
                 _ => {
+                    *front_drawn = None;
                     glass.finish_prepare();
                     let (g, l) = (&*glass, &*layer);
                     compositor.render_with(encoder, view, clear, &self.front, |pass, marker| g.draw(l, pass, marker));
@@ -434,6 +466,7 @@ impl Renderer {
         let snap = make_target(&mut self.compositor, self.gpu.device(), "nivra_snapshot", snap, size, old.map(|o| o.0));
         let front = make_target(&mut self.compositor, self.gpu.device(), "nivra_front", DRAWN, size, old.map(|o| o.1));
         self.nested = Some(Nested { size, snap, front, idle: 0 });
+        self.front_drawn = None;
     }
 }
 

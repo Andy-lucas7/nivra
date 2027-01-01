@@ -1,7 +1,7 @@
 //! API pública do vidro: parâmetros, backdrop e a lista de vidros por saída.
 
 #[allow(unused_imports)]
-use crate::damage::Damage;
+use crate::damage::{Area, Damage};
 use super::*;
 
 // ───────────────────────── API pública: parâmetros e lista ─────────────────────────
@@ -283,6 +283,12 @@ impl GlassLayer {
     /// Centro, meio tamanho e base do vidro `i` (para achar quais vidros estão dentro de outros).
     pub fn extent(&self, i: usize) -> Option<([f32; 2], [f32; 2], [f32; 4])> {
         self.draws.get(i).map(|d| (d.center, d.half, d.basis))
+    }
+
+    /// Px que o vidro `i` cobre num alvo de `size`, com folga.
+    pub(crate) fn area(&self, i: usize, size: (u32, u32)) -> Option<Area> {
+        let key = self.look(i, 0)?;
+        Some(key.bounds().area(size).unwrap_or([0, 0, size.0, size.1]))
     }
 
     /// Textura de fundo do vidro `i`.

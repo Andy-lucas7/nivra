@@ -27,7 +27,7 @@
 //! são reaproveitadas; bind groups em cache; só há alocação em resize, troca de asset ou texto novo);
 //! nenhum código de SO.
 
-use crate::damage::{scale_area, Area};
+use crate::damage::{pixels, scale_area, Area};
 use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
@@ -605,6 +605,32 @@ impl GlassRenderer {
             queue.write_buffer(&layer.globals, 0, bytemuck::bytes_of(&globals));
             layer.last_viewport = layer.viewport;
         }
+    }
+
+    /// Mudando `area` no fundo (do tamanho da tela) do vidro `i`, os px de tela em que ele pode mudar.
+    /// `None`: nenhum.
+    pub(crate) fn seen_from(&self, layer: &GlassLayer, i: usize, area: Area) -> Option<Area> {
+        if pixels(area) == 0 {
+            return None;
+        }
+        let d = layer.draws.get(i)?;
+        let p = &d.params;
+        let size = d.backdrop.size;
+        let blurred = if self.blur_enabled && p.blur_px > MIN_BLUR_PX {
+            self.blur.reach((p.blur_px * d.backdrop.src_per_screen_px).max(0.5), size, area)
+        } else {
+            area
+        };
+        // A lente desloca a leitura em até `refração × 1,35`, com a normal passando de 1 por pouco, e a
+        // dispersão estica isso em até 45 %.
+        let lens = (p.refraction_px.abs() * 3.0 + p.chroma_px.abs() * 5.0).ceil().min(size.0.max(size.1) as f32) as u32 + 2;
+        let edge = [size.0.div_ceil(500), size.1.div_ceil(500)];
+        Some([
+            blurred[0].saturating_sub(lens + edge[0]),
+            blurred[1].saturating_sub(lens + edge[1]),
+            (blurred[2] + lens + edge[0]).min(size.0),
+            (blurred[3] + lens + edge[1]).min(size.1),
+        ])
     }
 
     /// Diz o que mudou num fundo que passou de `from` para `to`: os borrões dele são refeitos só ali.
