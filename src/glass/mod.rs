@@ -27,6 +27,7 @@
 //! são reaproveitadas; bind groups em cache; só há alocação em resize, troca de asset ou texto novo);
 //! nenhum código de SO.
 
+use crate::damage::{scale_area, Area};
 use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
@@ -238,13 +239,27 @@ fn record_fullscreen(
     dynamic_offset: u32,
     target: &wgpu::TextureView,
 ) {
+    record_area(encoder, label, pipeline, group, dynamic_offset, target, None);
+}
+
+/// O mesmo só em `area`: o resto de `target` fica como estava.
+#[allow(clippy::too_many_arguments)]
+fn record_area(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::RenderPipeline,
+    group: &wgpu::BindGroup,
+    dynamic_offset: u32,
+    target: &wgpu::TextureView,
+    area: Option<Area>,
+) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view: target,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                load: if area.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
                 store: wgpu::StoreOp::Store,
             },
         })],
@@ -252,6 +267,9 @@ fn record_fullscreen(
         timestamp_writes: None,
         occlusion_query_set: None,
     });
+    if let Some([x0, y0, x1, y1]) = area {
+        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+    }
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[dynamic_offset]);
     pass.draw(0..3, 0..1);
@@ -300,6 +318,17 @@ fn make_target(
         _texture: texture,
         view,
     }
+}
+
+/// Um fundo que mudou só em parte de um quadro para o outro.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SourceDamage {
+    pub content_hash: u64,
+    /// `frame_token` do conteúdo anterior e do atual.
+    pub from: u64,
+    pub to: u64,
+    /// Em px do fundo.
+    pub area: Area,
 }
 
 mod blur;
@@ -576,6 +605,12 @@ impl GlassRenderer {
             queue.write_buffer(&layer.globals, 0, bytemuck::bytes_of(&globals));
             layer.last_viewport = layer.viewport;
         }
+    }
+
+    /// Diz o que mudou num fundo que passou de `from` para `to`: os borrões dele são refeitos só ali.
+    /// Vale até a próxima chamada.
+    pub(crate) fn set_damage(&mut self, damage: Option<SourceDamage>) {
+        self.blur.damage = damage;
     }
 
     /// Inicia um frame de preparação de vidros (zera o anel de uniforms 1× por encoder). O que for

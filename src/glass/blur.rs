@@ -3,6 +3,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::damage::pixels;
 
 // ───────────────────────── Pirâmide de blur ─────────────────────────
 
@@ -79,6 +80,8 @@ pub(super) struct Targets {
     /// calculados.
     down_key: Option<(u64, u64, u64)>,
     down_depth: usize,
+    /// Até que nível a descida ainda guarda o conteúdo de antes do dano deste quadro.
+    down_stale: usize,
     /// Relógio do último uso.
     used: u64,
 }
@@ -94,6 +97,7 @@ impl Targets {
             slots: Vec::with_capacity(RESULT_SLOTS),
             down_key: None,
             down_depth: 0,
+            down_stale: 0,
             used: 0,
         }
     }
@@ -152,6 +156,7 @@ pub(super) struct BlurPyramid {
     pub(super) frame_floor: u64,
     /// Qualidade: fração da resolução da saída no mip 0 (`RenderQuality`).
     pub(super) res_scale: f32,
+    pub(super) damage: Option<SourceDamage>,
 }
 
 impl BlurPyramid {
@@ -199,6 +204,7 @@ impl BlurPyramid {
             clock: 1,
             frame_floor: 1,
             res_scale: 1.0,
+            damage: None,
         }
     }
 
@@ -286,6 +292,7 @@ impl BlurPyramid {
             if t.down_key.is_some_and(|k| k.0 == content_hash) {
                 t.down_key = None;
                 t.down_depth = 0;
+                t.down_stale = 0;
             }
         }
     }
@@ -337,6 +344,13 @@ impl BlurPyramid {
         let needs_mip0_down = src.width as f32 > t.sizes[0].0 as f32 * 1.15
             || src.height as f32 > t.sizes[0].1 as f32 * 1.15;
 
+        // O fundo mudou só em parte: o borrão de antes é corrigido no lugar.
+        let damage = self.damage.filter(|d| (d.content_hash, d.to) == (req.content_hash, req.frame_token));
+        let before = damage.and_then(|d| {
+            let key = CacheKey { frame_token: d.from, ..key };
+            t.slots.iter().position(|s| s.key == Some(key) && s.size == mip_size)
+        });
+
         // Lugar do resultado: o menos usado que este frame ainda não tocou, ou um novo.
         let idle = t
             .slots
@@ -345,6 +359,7 @@ impl BlurPyramid {
             .filter(|(_, s)| s.stamp < floor)
             .min_by_key(|(_, s)| (u8::from(s.size != mip_size), s.stamp))
             .map(|(i, _)| i);
+        let idle = before.or(idle);
         if idle.is_none() && t.slots.len() >= MAX_RESULT_SLOTS {
             return None;
         }
@@ -352,6 +367,8 @@ impl BlurPyramid {
         // Cadeia de descida reaproveitada entre blurs do mesmo conteúdo/frame.
         let chain = (req.content_hash, src.id, req.frame_token);
         if t.down_key != Some(chain) {
+            let follows = damage.is_some_and(|d| t.down_key == Some((req.content_hash, src.id, d.from)));
+            t.down_stale = if follows { t.down_depth } else { 0 };
             t.down_key = Some(chain);
             t.down_depth = 0;
         }
@@ -376,6 +393,7 @@ impl BlurPyramid {
         for lvl in 0..=level {
             if need_down && lvl >= start_lvl && self.targets[set].down[lvl].is_none() {
                 let made = self.level(device, ring, "nivra_glass_down", self.targets[set].sizes[lvl]);
+                self.targets[set].down_stale = self.targets[set].down_stale.min(lvl);
                 self.targets[set].down[lvl] = Some(made);
             }
         }
@@ -412,6 +430,9 @@ impl BlurPyramid {
             g.1 = now;
         }
 
+        let src_size = (src.width, src.height);
+        let part = |to: (u32, u32), reach: [u32; 2]| damage.map(|d| scale_area(d.area, src_size, to, reach));
+
         // Passo 1: Downsample 2× progressivo (anti-aliased, 4 taps bilineares).
         let force_opaque = if req.opaque { 1.0 } else { 0.0 };
         if need_down && level >= first_down {
@@ -431,14 +452,18 @@ impl BlurPyramid {
                     b: [0.0; 4],
                 };
                 let dyn_off = ring.push(queue, &params)?;
-                record_fullscreen(
+                // Cada descida alcança 1 texel da anterior, que já traz a folga dela: 2 por nível sobram.
+                let area = part(t.sizes[lvl], [2 * (lvl as u32 + 1); 2]).filter(|_| lvl < t.down_stale);
+                record_area(
                     encoder,
                     "nivra_glass_down_pass",
                     &self.down,
                     group,
                     dyn_off,
                     &t.down[lvl].as_ref()?.tex.view,
+                    area,
                 );
+                stats.blur_pixels += pixels(area.unwrap_or([0, 0, t.sizes[lvl].0, t.sizes[lvl].1]));
                 stats.blur_passes += 1;
             }
             t.down_depth = t.down_depth.max(level + 1);
@@ -460,13 +485,23 @@ impl BlurPyramid {
             b: [0.0; 4],
         };
         let off_h = ring.push(queue, &params_h)?;
-        record_fullscreen(
+        // O passe vertical lê 7 linhas para cada lado do horizontal, que por isso refaz mais delas.
+        let near = 2 * (level as u32 + 1) + 7;
+        let edge = 3 + mip_size.1.div_ceil(1000);
+        let (area_h, area_v) = match before {
+            Some(_) => (part(mip_size, [near, near + 8 + edge]), part(mip_size, [near, near])),
+            None => (None, None),
+        };
+        let whole = [0, 0, mip_size.0, mip_size.1];
+        stats.blur_pixels += pixels(area_h.unwrap_or(whole)) + pixels(area_v.unwrap_or(whole));
+        record_area(
             encoder,
             "nivra_glass_gauss_h",
             &self.gauss,
             gauss_in,
             off_h,
             &t.horiz[level].as_ref()?.tex.view,
+            area_h,
         );
         stats.blur_passes += 1;
 
@@ -475,13 +510,14 @@ impl BlurPyramid {
             b: [0.0; 4],
         };
         let off_v = ring.push(queue, &params_v)?;
-        record_fullscreen(
+        record_area(
             encoder,
             "nivra_glass_gauss_v",
             &self.gauss,
             &t.horiz[level].as_ref()?.read,
             off_v,
             &t.slots[victim].tex.view,
+            area_v,
         );
         stats.blur_passes += 1;
 

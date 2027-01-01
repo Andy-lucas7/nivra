@@ -25,8 +25,9 @@
 
 use crate::trace::span;
 use crate::compositor::{BlendKind, Canvas, Compositor2D, QuadInstance, QuadKind, TextureId};
+use crate::damage::{pixels, Damage};
 use crate::geom::IDENTITY;
-use crate::glass::{hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer, GlassStats, LookKey};
+use crate::glass::{hash_combine, hash_str, GlassBackdrop, GlassLayer, GlassRenderer, GlassStats, LookKey, SourceDamage};
 use crate::gpu::{FrameStatus, GpuContext, WindowSurface};
 use crate::images::ImageCache;
 use crate::painter::{Painter, TextTextures, Tools};
@@ -76,6 +77,8 @@ struct Nested {
     idle: u32,
 }
 
+/// Identidade da cena como fundo de vidro.
+const SCENE: &str = "nivra.scene";
 /// Quadros sem vidro aninhado até soltar as texturas dele.
 const NESTED_IDLE_FRAMES: u32 = 240;
 /// De quantos em quantos quadros os textos fora de uso são soltos.
@@ -85,25 +88,35 @@ const TEXT_SWEEP_FRAMES: u64 = 600;
 #[derive(Default)]
 struct SceneCache {
     valid: bool,
+    /// O que mudou desde a última vez que ela foi desenhada.
+    damage: Damage,
     /// Muda a cada vez que a cena é redesenhada: é o que diz ao blur se o dele ainda vale.
     token: u64,
     clear: [f32; 4],
-    rasters: u64,
+    /// Quantos pixels dela já foram desenhados, desde o começo.
+    pixels: u64,
     glass: Vec<LookKey>,
     next_glass: Vec<LookKey>,
 }
 
 impl SceneCache {
-    /// Guarda o que o canvas tem neste quadro e diz se mudou: quads, vidros ou textos.
-    fn update(&mut self, canvas: &Canvas, quads_changed: bool, layer: &GlassLayer, compositor: &Compositor2D, rasters: u64) -> bool {
+    /// Guarda os vidros do canvas neste quadro e soma ao dano o que mudou: quads, textos e vidros.
+    fn update(&mut self, canvas: &Canvas, layer: &GlassLayer, compositor: &Compositor2D) -> Damage {
         std::mem::swap(&mut self.glass, &mut self.next_glass);
         self.glass.clear();
         for &m in &canvas.stage_markers {
             let version = layer.backdrop_of(m as usize).map_or(0, |id| compositor.texture_version(id));
             self.glass.extend(layer.look(m as usize, version));
         }
-        let changed = quads_changed || rasters != self.rasters || self.glass != self.next_glass;
-        self.rasters = rasters;
+        let mut changed = canvas.damage();
+        if self.glass.len() != self.next_glass.len() {
+            changed = Damage::All;
+        }
+        for (a, b) in self.glass.iter().zip(&self.next_glass).filter(|(a, b)| a != b) {
+            changed.add(a.bounds());
+            changed.add(b.bounds());
+        }
+        self.damage.add(changed);
         changed
     }
 }
@@ -258,7 +271,7 @@ impl Renderer {
     }
 
     fn scene_backdrop(&self) -> Option<GlassBackdrop> {
-        self.targets.as_ref().map(|t| screen_backdrop(t.scene.id, t.size, hash_str("nivra.scene")))
+        self.targets.as_ref().map(|t| screen_backdrop(t.scene.id, t.size, hash_str(SCENE)))
     }
 
     // ───────────────────────── Enviar ─────────────────────────
@@ -273,10 +286,10 @@ impl Renderer {
         };
         // A cena entra na frente como um quad de tela cheia, por baixo de tudo.
         full(scene, &mut self.front);
-        span("letras", || self.text.flush(self.gpu.device(), self.gpu.queue()));
-        let (back_changed, front_changed) = span("quads", || {
-            let back = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
-            (back, self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue()))
+        span("letras", || self.flush_text());
+        span("quads", || {
+            self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+            self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
         });
 
         self.back_glass.measure(&self.layer, &self.back);
@@ -295,14 +308,25 @@ impl Renderer {
         span("vidro", || self.glass.flush(&mut self.layer, self.gpu.device(), self.gpu.queue()));
 
         // A cena guardada ainda serve? E o que está sob o vidro de dentro, na frente?
-        let rasters = self.text.rasters();
-        let scene_changed = self.scene.update(&self.back, back_changed, &self.layer, &self.compositor, rasters);
-        if scene_changed || self.keep_busy {
+        self.scene.update(&self.back, &self.layer, &self.compositor);
+        // O vidro aninhado copia o que já foi desenhado: a cena dele é refeita inteira.
+        if self.scene.damage != Damage::None && self.back_glass.nested() || self.keep_busy {
             self.scene.valid = false;
         }
-        if self.front_cache.update(&self.front, front_changed, &self.layer, &self.compositor, rasters) {
+        if self.front_cache.update(&self.front, &self.layer, &self.compositor) != Damage::None {
             self.front_cache.token = self.front_cache.token.wrapping_add(1);
         }
+    }
+
+    /// Desenha os textos que mudaram e avisa quem usa as texturas deles, que são as mesmas.
+    fn flush_text(&mut self) {
+        self.text.flush(self.gpu.device(), self.gpu.queue());
+        self.text_tex.touch(&self.text.take_rewritten(), &mut self.compositor);
+    }
+
+    /// Pixels da cena redesenhados até agora (para medir).
+    pub fn scene_pixels(&self) -> u64 {
+        self.scene.pixels
     }
 
     /// Espera a vez do próximo quadro de `surface`. Ver [`WindowSurface::wait_frame`].
@@ -331,15 +355,23 @@ impl Renderer {
         };
         // Sem vidro aninhado a cópia nunca é feita: a própria cena ocupa o lugar no descritor.
         let snapshot = nested.map_or(&t.scene.texture, |n| &n.snap.texture);
-        let to = StageTarget { texture: &t.scene.texture, view: &t.scene.view, snapshot, size: t.size, clear };
+        let to = StageTarget { texture: &t.scene.texture, view: &t.scene.view, snapshot, size: t.size, clear, area: None };
         surface.render_with(&self.gpu, |encoder, view| {
             glass.begin_prepare();
             // 1) Cena numa textura, se ela mudou.
-            if !cache.valid || cache.clear != clear {
+            let whole = !cache.valid || cache.clear != clear;
+            let area = if whole { None } else { cache.damage.area(t.size) };
+            glass.set_damage(None);
+            if area.is_none_or(|a| pixels(a) > 0) {
                 self.back_glass.prepare_base(glass, layer, encoder, gpu, &backdrop);
-                self.back_glass.render(compositor, glass, layer, encoder, gpu, &self.back, to, &backdrop);
-                (cache.valid, cache.clear, cache.token) = (true, clear, cache.token.wrapping_add(1));
+                self.back_glass.render(compositor, glass, layer, encoder, gpu, &self.back, StageTarget { area, ..to }, &backdrop);
+                let from = cache.token;
+                (cache.valid, cache.clear, cache.token) = (true, clear, from.wrapping_add(1));
+                cache.pixels += area.map_or(u64::from(t.size.0) * u64::from(t.size.1), pixels);
+                // O desfoque da cena, na frente, também só refaz essa parte.
+                glass.set_damage(area.map(|area| SourceDamage { content_hash: hash_str(SCENE), from, to: cache.token, area }));
             }
+            cache.damage = Damage::None;
             // 2) Frente: a cena composta e o vidro que borra o que já está pronto neste quadro.
             self.front_glass.prepare_base(glass, layer, encoder, StageGpu { frame_token: cache.token, ..gpu }, &backdrop);
             match nested {
@@ -362,8 +394,8 @@ impl Renderer {
 
     /// Fecha e apresenta um canvas à parte (sem vidro).
     pub fn present_canvas(&mut self, canvas: &mut Canvas, surface: &mut WindowSurface, clear: [f32; 4]) -> FrameStatus {
+        self.flush_text();
         let (device, queue) = (self.gpu.device(), self.gpu.queue());
-        self.text.flush(device, queue);
         canvas.flush(&self.compositor, device, queue);
         surface.render_with(&self.gpu, |encoder, view| self.compositor.render(encoder, view, clear, canvas))
     }

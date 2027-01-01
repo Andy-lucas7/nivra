@@ -1,6 +1,7 @@
 //! API pública do vidro: parâmetros, backdrop e a lista de vidros por saída.
 
 #[allow(unused_imports)]
+use crate::damage::Damage;
 use super::*;
 
 // ───────────────────────── API pública: parâmetros e lista ─────────────────────────
@@ -323,6 +324,17 @@ pub struct LookKey {
     glyph: Option<(Arc<str>, u64, u32)>,
 }
 
+impl LookKey {
+    /// Caixa do vidro na tela, com folga.
+    pub(crate) fn bounds(&self) -> Damage {
+        let ([cx, cy, hx, hy], b) = (self.inst.geo, self.inst.xf);
+        let margin = 1.5 / b[0].hypot(b[1]).max(1e-3);
+        let (hx, hy) = (hx + margin, hy + margin);
+        let (ex, ey) = (b[0].abs() * hx + b[2].abs() * hy + 1.0, b[1].abs() * hx + b[3].abs() * hy + 1.0);
+        Damage::Part([cx - ex, cy - ey, cx + ex, cy + ey])
+    }
+}
+
 impl PartialEq for LookKey {
     fn eq(&self, o: &Self) -> bool {
         bytemuck::bytes_of(&self.inst) == bytemuck::bytes_of(&o.inst) && self.blur == o.blur && self.backdrop == o.backdrop && self.glyph == o.glyph
@@ -335,5 +347,7 @@ pub struct GlassStats {
     pub blur_hits: u64,
     pub blur_misses: u64,
     pub blur_passes: u64,
+    /// Pixels desenhados por esses passes.
+    pub blur_pixels: u64,
     pub glyph_builds: u64,
 }

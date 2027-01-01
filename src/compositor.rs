@@ -12,6 +12,7 @@
 //! instâncias só cresce quando a cena passa a ter mais elementos, nunca por frame); sem
 //! `unwrap/expect`; nenhum código de SO.
 
+use crate::damage::{quad_bounds, Area, Damage};
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -259,6 +260,8 @@ struct TextureEntry {
 pub struct Compositor2D {
     format: wgpu::TextureFormat,
     pipelines: [wgpu::RenderPipeline; BlendKind::COUNT],
+    /// Escreve a cor de `set_blend_constant` por cima do que houver.
+    erase: wgpu::RenderPipeline,
     canvas_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -474,10 +477,28 @@ impl Compositor2D {
             })
         };
         let pipelines = BlendKind::ALL.map(make);
+        let constant = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add };
+        let erase = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nivra_c2d_erase"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("nivra_c2d_erase"), bind_group_layouts: &[], push_constant_ranges: &[] })),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_erase"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_erase"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: constant, alpha: constant }), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
 
         let mut this = Self {
             format,
             pipelines,
+            erase,
             canvas_layout,
             texture_layout,
             sampler,
@@ -549,6 +570,14 @@ impl Compositor2D {
             version,
             alias: Some(target),
         })
+    }
+
+    /// O conteúdo de `id` foi reescrito no lugar: quem o desenha precisa sair de novo.
+    pub(crate) fn touch(&mut self, id: TextureId) {
+        let version = self.bump_version();
+        if let Some(t) = self.textures.get_mut(id.0 as usize) {
+            t.version = version;
+        }
     }
 
     /// Redireciona o alias para outra textura. Sem alocação: a lista já gravada passa a desenhar
@@ -879,10 +908,28 @@ impl Compositor2D {
         clear: Option<[f32; 4]>,
         canvas: &Canvas,
         range: std::ops::Range<usize>,
+        on_marker: F,
+    ) where
+        F: FnMut(&mut wgpu::RenderPass<'_>, u32),
+    {
+        self.render_area(encoder, view, clear, canvas, range, None, on_marker);
+    }
+
+    /// Como `render_range_with`, mexendo só nos pixels de `area`: o resto do alvo fica como estava.
+    pub(crate) fn render_area<F>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        clear: Option<[f32; 4]>,
+        canvas: &Canvas,
+        range: std::ops::Range<usize>,
+        area: Option<Area>,
         mut on_marker: F,
     ) where
         F: FnMut(&mut wgpu::RenderPass<'_>, u32),
     {
+        let erase = clear.filter(|_| area.is_some());
+        let clear = clear.filter(|_| area.is_none());
         let load = match clear {
             Some(c) => wgpu::LoadOp::Clear(wgpu::Color {
                 r: f64::from(c[0]),
@@ -906,6 +953,15 @@ impl Compositor2D {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
+        if let Some([x0, y0, x1, y1]) = area {
+            pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        }
+        // O `Clear` do passe ignora o recorte: aqui um triângulo escreve a mesma cor.
+        if let Some([r, g, b, a]) = erase {
+            pass.set_pipeline(&self.erase);
+            pass.set_blend_constant(wgpu::Color { r: f64::from(r), g: f64::from(g), b: f64::from(b), a: f64::from(a) });
+            pass.draw(0..3, 0..1);
+        }
         let end = range.end.min(canvas.batches.len());
         self.draw_batches(canvas, range.start.min(end)..end, &mut pass, &mut on_marker);
     }
@@ -983,6 +1039,17 @@ pub struct BackdropTarget {
     pub version: u64,
 }
 
+/// Um desenho da lista, na ordem: o que o identifica além da instância.
+#[derive(Clone, Copy, PartialEq)]
+struct Drawn {
+    blend: BlendKind,
+    tex: TextureId,
+    version: u64,
+    marker: bool,
+    /// Índice da instância (marcadores não têm).
+    inst: usize,
+}
+
 pub struct Canvas {
     viewport: (u32, u32),
     globals: wgpu::Buffer,
@@ -1027,6 +1094,8 @@ pub struct Canvas {
     versions: Vec<u64>,
     last_versions: Vec<u64>,
     last_viewport: (u32, u32),
+    /// O que o último `flush` mudou, fora os vidros.
+    damage: Damage,
 }
 
 impl Canvas {
@@ -1068,7 +1137,52 @@ impl Canvas {
             versions: Vec::with_capacity(64),
             last_versions: Vec::with_capacity(64),
             last_viewport: (0, 0),
+            damage: Damage::All,
         }
+    }
+
+    /// Área dos quads que o último `flush` mudou (os vidros são de quem os guarda).
+    pub(crate) fn damage(&self) -> Damage {
+        self.damage
+    }
+
+    /// Compara as duas listas desenho a desenho. Iguais no começo e no fim, só o miolo mudou.
+    fn diff(&self) -> Damage {
+        fn list<'a>(batches: &'a [Batch], versions: &'a [u64]) -> impl Iterator<Item = Drawn> + 'a {
+            batches.iter().zip(versions).flat_map(|(b, &version)| {
+                let marker = b.marker != NO_MARKER;
+                let range = if marker { b.start..b.start.saturating_add(1) } else { b.start..b.end };
+                range.map(move |i| Drawn { blend: b.blend, tex: b.tex, version, marker, inst: i as usize })
+            })
+        }
+        let old: Vec<Drawn> = list(&self.last_batches, &self.last_versions).collect();
+        let new: Vec<Drawn> = list(&self.batches, &self.versions).collect();
+        let (was, is) = (&self.base_instances, &self.gpu_instances);
+        let same = |a: &Drawn, b: &Drawn| {
+            Drawn { inst: 0, ..*a } == Drawn { inst: 0, ..*b }
+                && (a.marker || was.get(a.inst).map(bytemuck::bytes_of) == is.get(b.inst).map(bytemuck::bytes_of))
+        };
+        let mut damage = Damage::None;
+        let mut add = |d: &Drawn, from: &[QuadInstance]| {
+            damage.add(match from.get(d.inst) {
+                Some(q) if !d.marker => quad_bounds(q),
+                // Um vidro entrou, saiu ou trocou de lugar na ordem.
+                _ => Damage::All,
+            });
+        };
+        if old.len() == new.len() {
+            for (a, b) in old.iter().zip(&new).filter(|(a, b)| !same(a, b)) {
+                add(a, was);
+                add(b, is);
+            }
+        } else {
+            let head = old.iter().zip(&new).take_while(|(a, b)| same(a, b)).count();
+            let (old, new) = (&old[head..], &new[head..]);
+            let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| same(a, b)).count();
+            old[..old.len() - tail].iter().for_each(|d| add(d, was));
+            new[..new.len() - tail].iter().for_each(|d| add(d, is));
+        }
+        damage
     }
 
     /// Aloca ou reutiliza a textura de backdrop composto no tamanho `(w, h)`. Devolve `true` se
@@ -1427,6 +1541,13 @@ impl Canvas {
                 Batch { marker: NO_MARKER, ..*a } == Batch { marker: NO_MARKER, ..*b } && (a.marker == NO_MARKER) == (b.marker == NO_MARKER)
             });
         let changed = !(same_quads && same_size && same_batches && self.versions == self.last_versions);
+        self.damage = if !changed {
+            Damage::None
+        } else if self.moved || !same_size {
+            Damage::All
+        } else {
+            self.diff()
+        };
 
         if self.gpu_instances.len() > self.capacity {
             let capacity = self.gpu_instances.len().next_power_of_two();

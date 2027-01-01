@@ -258,6 +258,7 @@ pub struct TextSystem {
     /// Última geração de textura entregue: nenhum slot repete a de outro, nem a de um já solto.
     last_tex_gen: u64,
     rasters: u64,
+    rewritten: Vec<u64>,
     serial: u64,
     /// Folha em que os textos novos são desenhados juntos, e a última passada que a usou.
     sheet: Option<wgpu::Texture>,
@@ -521,6 +522,7 @@ impl TextSystem {
             stretcher: None,
             last_tex_gen: 0,
             rasters: 0,
+            rewritten: Vec::new(),
             serial: 0,
             sheet: None,
             sheet_serial: 0,
@@ -648,6 +650,11 @@ impl TextSystem {
             keep
         });
         dead
+    }
+
+    /// `tex_gen` das texturas reescritas desde a última chamada.
+    pub(crate) fn take_rewritten(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.rewritten)
     }
 
     /// Quantos textos já foram rasterizados. Se não andou entre dois quadros, nenhuma textura de
@@ -896,6 +903,7 @@ impl TextSystem {
                 slot.needs_raster = false;
                 slot.painted = true;
                 self.rasters += 1;
+                self.rewritten.push(slot.tex_gen);
                 // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon. Sem contornos
                 // (fonte bitmap/emoji), cai no raster comum.
                 if slot.stretch <= 1.004 || !pen.stretched(slot, self.stretcher.as_deref_mut()) {

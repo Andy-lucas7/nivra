@@ -33,6 +33,16 @@ impl TextTextures {
         }
     }
 
+    /// As texturas destas gerações foram reescritas: marca as que já estão em uso.
+    pub(crate) fn touch(&self, rewritten: &[u64], compositor: &mut Compositor2D) {
+        if rewritten.is_empty() {
+            return;
+        }
+        for (id, _) in self.map.values().filter(|(_, gen)| rewritten.contains(gen)) {
+            compositor.touch(*id);
+        }
+    }
+
     /// Solta todas (junto com `TextSystem::clear`).
     pub fn clear(&mut self, compositor: &mut Compositor2D) {
         for (_, (id, _)) in self.map.drain() {

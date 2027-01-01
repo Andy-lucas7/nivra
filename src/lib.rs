@@ -27,6 +27,7 @@
 
 pub mod bake;
 pub mod compositor;
+mod damage;
 pub mod geom;
 pub mod glass;
 pub mod governor;

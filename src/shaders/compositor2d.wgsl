@@ -226,3 +226,14 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 fn fs_copy(in: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(textureLoad(tex, vec2<i32>(in.pos.xy), 0).rgb, 1.0);
 }
+
+// Apaga a área recortada: a cor é a constante da mistura.
+@vertex
+fn vs_erase(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32((vi << 1u) & 2u) * 2.0 - 1.0, f32(vi & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_erase() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
