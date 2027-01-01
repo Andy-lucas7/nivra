@@ -894,6 +894,7 @@ impl TextSystem {
         };
         let mut rest = &mut pending[..];
         while !rest.is_empty() {
+            let batch_began = Instant::now();
             let count = match self.budget {
                 None => rest.len(),
                 Some(_) => batch(rest.iter().map(|s| (s.painted, s.key.text.len()))),
@@ -918,7 +919,8 @@ impl TextSystem {
                 // As letras do lote já estão nas texturas: o atlas pode trocá-las em vez de crescer.
                 pen.atlas.trim();
             }
-            if self.budget.is_some_and(|b| began.elapsed() >= b) {
+            // Outro lote custa mais ou menos o que este custou: só entra se couber.
+            if self.budget.is_some_and(|b| began.elapsed() + batch_began.elapsed() > b) {
                 break;
             }
         }
