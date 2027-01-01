@@ -367,7 +367,7 @@ impl Uploader {
         pixels.copy_to(&mut encoder, &texture);
         let mipgen = self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
         mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
-        self.queue.submit([encoder.finish()]);
+        crate::trace::span("enviar imagem", || self.queue.submit([encoder.finish()]));
         crate::images::release_after(&self.queue, pixels);
         Some(ReadyTexture(texture))
     }

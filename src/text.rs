@@ -35,6 +35,8 @@ use glyphon::{
     Cache, ColorMode, ContentType, CustomGlyph, RasterizeCustomGlyphRequest, RasterizedCustomGlyph, Resolution, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 
+use crate::trace::span;
+
 /// Callback de plataforma que resolve apenas os arquivos de fonte (`.ttf/.otf/.ttc/.otc`) de uma
 /// família específica, sem carregar todas as fontes do sistema operacional.
 pub type FontResolver = Box<dyn Fn(&str) -> Vec<PathBuf> + Send>;
@@ -906,7 +908,7 @@ impl TextSystem {
                 self.rewritten.push(slot.tex_gen);
                 // Alongado: contornos vetoriais → textura (CPU), sem passar pelo glyphon. Sem contornos
                 // (fonte bitmap/emoji), cai no raster comum.
-                if slot.stretch <= 1.004 || !pen.stretched(slot, self.stretcher.as_deref_mut()) {
+                if slot.stretch <= 1.004 || !span("letras: alongar", || pen.stretched(slot, self.stretcher.as_deref_mut())) {
                     common.push(&**slot);
                 }
             }
@@ -1068,11 +1070,12 @@ impl Pen<'_> {
     fn prepare<'t>(&mut self, size: (u32, u32), areas: impl Fn() -> Vec<TextArea<'t>>) -> bool {
         self.viewport.update(self.queue, Resolution { width: size.0, height: size.1 });
         for attempt in 0..2 {
-            if self
-                .renderer
-                .prepare_with_custom(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash, blank)
-                .is_ok()
-            {
+            let ready = span("letras: glifos", || {
+                self.renderer
+                    .prepare_with_custom(self.device, self.queue, self.fonts, self.atlas, self.viewport, areas(), self.swash, blank)
+                    .is_ok()
+            });
+            if ready {
                 return true;
             }
             if attempt == 0 {
@@ -1112,7 +1115,7 @@ impl Pen<'_> {
         // Sem glifos (atlas cheio ou glifo removido dele): a textura fica transparente até a próxima
         // mudança de texto.
         let _ = self.pass(&mut encoder, &tex.view, ready);
-        self.queue.submit(std::iter::once(encoder.finish()));
+        span("letras: enviar", || self.queue.submit(std::iter::once(encoder.finish())));
     }
 
     /// Os textos de uma folha, desenhados juntos e copiados cada um para a sua textura. `false` =
@@ -1147,7 +1150,7 @@ impl Pen<'_> {
                 wgpu::Extent3d { width: tex.cap.0, height: tex.cap.1, depth_or_array_layers: 1 },
             );
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
+        span("letras: enviar", || self.queue.submit(std::iter::once(encoder.finish())));
         true
     }
 
