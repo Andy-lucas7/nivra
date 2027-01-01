@@ -108,6 +108,9 @@ pub struct GpuContext {
     uncaptured_error: Arc<AtomicBool>,
 }
 
+/// Texturas e buffers ligados ao mesmo tempo (32 bytes cada).
+const MAX_BINDINGS: u32 = 32_768;
+
 impl GpuContext {
     /// Cria a instância DX12, a primeira superfície e o adapter `LowPower` compatível com ela
     /// (cai para o adapter de software se não houver GPU compatível).
@@ -156,6 +159,9 @@ impl GpuContext {
             &wgpu::DeviceDescriptor {
                 label: Some("nivra_dx12_device"),
                 required_features,
+                // No DX12 a wgpu reserva já a tabela de descritores inteira: o milhão do padrão são 32 MB
+                // parados. Uma interface usa algumas centenas.
+                required_limits: wgpu::Limits { max_non_sampler_bindings: MAX_BINDINGS, ..Default::default() },
                 // Blocos de subalocação mínimos (8 MB device / 4 MB host em vez de 256 MB / 64 MB).
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
