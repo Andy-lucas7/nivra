@@ -19,6 +19,10 @@ struct Params {
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    // Pesos da Gaussiana (taps 1..7) e a soma de todos: iguais no passe inteiro, contados uma vez
+    // por vértice em vez de sete `exp` por pixel.
+    @location(1) @interpolate(flat) w0: vec4<f32>,
+    @location(2) @interpolate(flat) w1: vec4<f32>,
 };
 
 @vertex
@@ -29,6 +33,17 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
     out.pos = vec4<f32>(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
     // v = 0 no topo da textura.
     out.uv = vec2<f32>(x, 1.0 - y);
+    let sigma = max(p.a.z, 0.28);
+    let inv2s2 = 0.5 / (sigma * sigma);
+    var w: array<f32, 7>;
+    var wsum = 1.0;
+    for (var i = 1; i <= 7; i = i + 1) {
+        let fi = f32(i);
+        w[i - 1] = exp(-fi * fi * inv2s2);
+        wsum += 2.0 * w[i - 1];
+    }
+    out.w0 = vec4<f32>(w[0], w[1], w[2], w[3]);
+    out.w1 = vec4<f32>(w[4], w[5], w[6], wsum);
     return out;
 }
 
@@ -54,18 +69,14 @@ fn fs_down(in: VOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_gauss(in: VOut) -> @location(0) vec4<f32> {
     let step = p.a.xy;
-    let sigma = max(p.a.z, 0.28);
-    let inv2s2 = 0.5 / (sigma * sigma);
     var sum = tap(in.uv);
-    var wsum = 1.0;
+    sum += (tap(in.uv + step * 1.0) + tap(in.uv - step * 1.0)) * in.w0.x;
+    sum += (tap(in.uv + step * 2.0) + tap(in.uv - step * 2.0)) * in.w0.y;
+    sum += (tap(in.uv + step * 3.0) + tap(in.uv - step * 3.0)) * in.w0.z;
+    sum += (tap(in.uv + step * 4.0) + tap(in.uv - step * 4.0)) * in.w0.w;
+    sum += (tap(in.uv + step * 5.0) + tap(in.uv - step * 5.0)) * in.w1.x;
+    sum += (tap(in.uv + step * 6.0) + tap(in.uv - step * 6.0)) * in.w1.y;
+    sum += (tap(in.uv + step * 7.0) + tap(in.uv - step * 7.0)) * in.w1.z;
 
-    for (var i = 1; i <= 7; i = i + 1) {
-        let fi = f32(i);
-        let w = exp(-fi * fi * inv2s2);
-        let off = step * fi;
-        sum += (tap(in.uv + off) + tap(in.uv - off)) * w;
-        wsum += 2.0 * w;
-    }
-
-    return sum / wsum;
+    return sum / in.w1.w;
 }

@@ -81,17 +81,24 @@ fn sample_backdrop(inst: Inst, vp: vec2<f32>) -> vec4<f32> {
     let eps = 0.0015 * (inst.bg.zw - inst.bg.xy);
     let tuv = clamp(uv, inst.bg.xy + eps, inst.bg.zw - eps);
     let opaque_bg = inst.tint.w >= 0.5;
-    var sharp = textureSampleLevel(sharp_tex, smp, tuv, 0.0);
-    if (opaque_bg) {
-        sharp.a = 1.0;
-    }
     let blur_mix = inst.p0.x;
-    if (blur_mix <= 0.001) {
-        return sharp;
+    var sharp = vec4<f32>(0.0);
+    // Com o borrão inteiro o nítido não aparece: não é lido.
+    if (blur_mix < 1.0) {
+        sharp = textureSampleLevel(sharp_tex, smp, tuv, 0.0);
+        if (opaque_bg) {
+            sharp.a = 1.0;
+        }
+        if (blur_mix <= 0.001) {
+            return sharp;
+        }
     }
     var blurred = textureSampleLevel(blur_tex, smp, tuv, 0.0);
     if (opaque_bg) {
         blurred.a = 1.0;
+    }
+    if (blur_mix >= 1.0) {
+        return blurred;
     }
     return mix(sharp, blurred, blur_mix);
 }

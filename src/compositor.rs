@@ -58,11 +58,21 @@ pub enum BlendKind {
     Plus = 1,
     Multiply = 2,
     Screen = 3,
+    /// Substitui o destino pela textura, texel a pixel, sem forma, filtro nem mistura. Só para uma
+    /// textura opaca do tamanho do alvo, num quad que o cobre inteiro (a cena pronta).
+    Copy = 4,
 }
 
 impl BlendKind {
-    const COUNT: usize = 4;
-    const ALL: [Self; Self::COUNT] = [Self::Normal, Self::Plus, Self::Multiply, Self::Screen];
+    const COUNT: usize = 5;
+    const ALL: [Self; Self::COUNT] = [Self::Normal, Self::Plus, Self::Multiply, Self::Screen, Self::Copy];
+
+    fn fragment(self) -> &'static str {
+        match self {
+            Self::Copy => "fs_copy",
+            _ => "fs_main",
+        }
+    }
 
     fn state(self) -> wgpu::BlendState {
         use wgpu::BlendFactor as F;
@@ -72,7 +82,7 @@ impl BlendKind {
             operation: wgpu::BlendOperation::Add,
         };
         let color = match self {
-            Self::Normal => alpha,
+            Self::Normal | Self::Copy => alpha,
             Self::Plus => wgpu::BlendComponent {
                 src_factor: F::One,
                 dst_factor: F::One,
@@ -444,11 +454,11 @@ impl Compositor2D {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(blend.fragment()),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(blend.state()),
+                        blend: (blend != BlendKind::Copy).then(|| blend.state()),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),

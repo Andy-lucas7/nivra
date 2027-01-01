@@ -127,6 +127,14 @@ fn gradient_t(inst: Inst, local: vec2<f32>) -> f32 {
 // feita na codificação da tela: um branco com 50 % de área sairia com ~22 % da luz e a curva clara
 // sobre escuro apareceria em degraus. O expoente devolve essa luz só às cores claras.
 fn edge_coverage(area: f32, rgb: vec3<f32>) -> f32 {
+    // Quase todo pixel está inteiro dentro ou inteiro fora: aí a curva não muda nada e o `pow`
+    // custaria caro numa GPU integrada.
+    if (area >= 1.0) {
+        return 1.0;
+    }
+    if (area <= 0.0) {
+        return 0.0;
+    }
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     let gamma = 1.0 + 0.8 * smoothstep(0.45, 1.0, luma);
     return pow(max(area, 1e-6), 1.0 / gamma) * step(1e-6, area);
@@ -161,13 +169,18 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             fill = mix(inst.color, inst.color2, clamp(gradient_t(inst, in.local), 0.0, 1.0));
         }
 
-        // O tipo é por instância (fluxo não uniforme): as derivadas saem de `local` no começo e
-        // vão explícitas. Elas já trazem a perspectiva, então a filtragem anisotrópica mantém
-        // nítida a imagem vista de lado; o fator < 1 compensa o borrão do trilinear.
-        let uvn = in.local / (2.0 * max(hs, vec2<f32>(1e-4))) + vec2<f32>(0.5);
-        let uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, uvn);
-        let to_uv = (inst.uv_rect.zw - inst.uv_rect.xy) / (2.0 * max(hs, vec2<f32>(1e-4))) * MIP_SHARPEN;
-        let t = textureSampleGrad(tex, samp, uv, local_dx * to_uv, local_dy * to_uv);
+        // Só quem mostra textura a lê: véus, gradientes e painéis cobrem a tela inteira e não
+        // precisam gastar banda de memória. O tipo é por instância (fluxo não uniforme), então as
+        // derivadas saem de `local` no começo e vão explícitas. Elas já trazem a perspectiva, e a
+        // filtragem anisotrópica mantém nítida a imagem vista de lado; o fator < 1 compensa o
+        // borrão do trilinear.
+        var t = vec4<f32>(1.0);
+        if (kind == KIND_TEXTURE || kind == KIND_OPAQUE || kind == KIND_MASK) {
+            let uvn = in.local / (2.0 * max(hs, vec2<f32>(1e-4))) + vec2<f32>(0.5);
+            let uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, uvn);
+            let to_uv = (inst.uv_rect.zw - inst.uv_rect.xy) / (2.0 * max(hs, vec2<f32>(1e-4))) * MIP_SHARPEN;
+            t = textureSampleGrad(tex, samp, uv, local_dx * to_uv, local_dy * to_uv);
+        }
 
         var rgba: vec4<f32>;
         if (kind == KIND_TEXTURE) {
@@ -206,4 +219,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
 
     return out;
+}
+
+// Cópia da cena pronta para a tela, 1:1 e opaca: um texel por pixel, sem forma, filtro nem mistura.
+@fragment
+fn fs_copy(in: VOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(tex, vec2<i32>(in.pos.xy), 0).rgb, 1.0);
 }

@@ -251,7 +251,7 @@ impl Renderer {
         let (scene, size) = (t.scene.id, t.size);
         let full = |id: TextureId, canvas: &mut Canvas| {
             let half = [size.0 as f32 * 0.5, size.1 as f32 * 0.5];
-            canvas.push(0, BlendKind::Normal, id, QuadInstance::new(half, half, IDENTITY, 1.0).kind(QuadKind::Opaque));
+            canvas.push(0, BlendKind::Copy, id, QuadInstance::new(half, half, IDENTITY, 1.0).kind(QuadKind::Opaque));
         };
         // A cena entra na frente como um quad de tela cheia, por baixo de tudo.
         full(scene, &mut self.front);
