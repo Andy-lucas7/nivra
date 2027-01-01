@@ -168,15 +168,19 @@ fn quadro_parado_nao_refaz_blur() {
     let arts = arts();
     let Some((mut r, mut s, _)) = screen() else { return };
     let nested = Frame { nested: true, ..BASE };
-    for (f, only_front) in [(BASE, false), (nested, true)] {
+    for f in [BASE, nested] {
         show(&mut r, &mut s, &arts, f);
         let before = r.glass_stats().blur_passes;
         draw(&mut r, &arts, f);
         r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
         let passes = r.glass_stats().blur_passes - before;
-        // O vidro de dentro borra um painel refeito a cada quadro; o resto está guardado.
-        assert_eq!(passes > 0, only_front, "{passes} passes num quadro igual ao anterior");
+        assert_eq!(passes, 0, "quadro igual ao anterior");
     }
+    // Mudou a frente, debaixo do vidro de dentro ou não: o blur dele é refeito.
+    let before = r.glass_stats().blur_passes;
+    draw(&mut r, &arts, Frame { button: 0.9, ..nested });
+    r.present(&mut s, [0.0, 0.0, 0.0, 1.0]);
+    assert!(r.glass_stats().blur_passes > before, "a frente mudou e o blur de dentro ficou velho");
 }
 
 #[test]

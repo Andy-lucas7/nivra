@@ -50,6 +50,8 @@ pub struct Renderer {
     front_glass: GlassStages,
     frame_token: u64,
     scene: SceneCache,
+    /// O mesmo para a frente: é o que diz se o blur do vidro dentro de vidro ainda vale.
+    front_cache: SceneCache,
     /// Redesenha a cena em todo quadro, mesmo parada. Serve para não deixar uma GPU integrada baixar
     /// o clock entre uma animação e outra.
     pub keep_busy: bool,
@@ -91,6 +93,21 @@ struct SceneCache {
     next_glass: Vec<LookKey>,
 }
 
+impl SceneCache {
+    /// Guarda o que o canvas tem neste quadro e diz se mudou: quads, vidros ou textos.
+    fn update(&mut self, canvas: &Canvas, quads_changed: bool, layer: &GlassLayer, compositor: &Compositor2D, rasters: u64) -> bool {
+        std::mem::swap(&mut self.glass, &mut self.next_glass);
+        self.glass.clear();
+        for &m in &canvas.stage_markers {
+            let version = layer.backdrop_of(m as usize).map_or(0, |id| compositor.texture_version(id));
+            self.glass.extend(layer.look(m as usize, version));
+        }
+        let changed = quads_changed || rasters != self.rasters || self.glass != self.next_glass;
+        self.rasters = rasters;
+        changed
+    }
+}
+
 struct Target {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -120,6 +137,7 @@ impl Renderer {
             front_glass: GlassStages::new(),
             frame_token: 0,
             scene: SceneCache::default(),
+            front_cache: SceneCache::default(),
             keep_busy: false,
             compositor,
             gpu,
@@ -256,10 +274,9 @@ impl Renderer {
         // A cena entra na frente como um quad de tela cheia, por baixo de tudo.
         full(scene, &mut self.front);
         span("letras", || self.text.flush(self.gpu.device(), self.gpu.queue()));
-        let back_changed = span("quads", || {
-            let changed = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
-            self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
-            changed
+        let (back_changed, front_changed) = span("quads", || {
+            let back = self.back.flush(&self.compositor, self.gpu.device(), self.gpu.queue());
+            (back, self.front.flush(&self.compositor, self.gpu.device(), self.gpu.queue()))
         });
 
         self.back_glass.measure(&self.layer, &self.back);
@@ -277,19 +294,15 @@ impl Renderer {
         }
         span("vidro", || self.glass.flush(&mut self.layer, self.gpu.device(), self.gpu.queue()));
 
-        // A cena guardada ainda serve? Só se os quads, os vidros e os textos dela são os mesmos.
-        let cache = &mut self.scene;
-        std::mem::swap(&mut cache.glass, &mut cache.next_glass);
-        cache.glass.clear();
-        for &m in &self.back.stage_markers {
-            let version = self.layer.backdrop_of(m as usize).map_or(0, |id| self.compositor.texture_version(id));
-            cache.glass.extend(self.layer.look(m as usize, version));
-        }
+        // A cena guardada ainda serve? E o que está sob o vidro de dentro, na frente?
         let rasters = self.text.rasters();
-        if back_changed || self.keep_busy || rasters != cache.rasters || cache.glass != cache.next_glass {
-            cache.valid = false;
+        let scene_changed = self.scene.update(&self.back, back_changed, &self.layer, &self.compositor, rasters);
+        if scene_changed || self.keep_busy {
+            self.scene.valid = false;
         }
-        cache.rasters = rasters;
+        if self.front_cache.update(&self.front, front_changed, &self.layer, &self.compositor, rasters) {
+            self.front_cache.token = self.front_cache.token.wrapping_add(1);
+        }
     }
 
     /// Espera a vez do próximo quadro de `surface`. Ver [`WindowSurface::wait_frame`].
@@ -303,6 +316,7 @@ impl Renderer {
         let Some(t) = &self.targets else { return FrameStatus::Retry };
         let gpu = StageGpu { device: self.gpu.device(), queue: self.gpu.queue(), frame_token: self.frame_token };
         let (compositor, glass, layer, cache) = (&self.compositor, &mut self.glass, &mut self.layer, &mut self.scene);
+        let front_token = self.front_cache.token;
         let nested = self.nested.as_ref();
         let scene_version = compositor.texture_version(t.scene.id);
         let snap = nested.map(|n| (n.snap.id, &n.snap.view, compositor.texture_version(n.snap.id)));
@@ -331,7 +345,9 @@ impl Renderer {
             match nested {
                 Some(n) if self.front_glass.nested() => {
                     let to = StageTarget { texture: &n.front.texture, view: &n.front.view, ..to };
-                    self.front_glass.render(compositor, glass, layer, encoder, gpu, &self.front, to, &backdrop);
+                    // Só refaz o blur de dentro se a cena ou a frente mudaram.
+                    let token = hash_combine(cache.token, front_token);
+                    self.front_glass.render(compositor, glass, layer, encoder, StageGpu { frame_token: token, ..gpu }, &self.front, to, &backdrop);
                     glass.finish_prepare();
                     compositor.render(encoder, view, clear, &self.blit);
                 }
