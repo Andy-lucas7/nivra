@@ -37,13 +37,38 @@ impl Turn {
 
     fn outside<R>(&self, f: impl FnOnce() -> R) -> R {
         let _one = hold(&self.work);
+        self.quiet();
+        f()
+    }
+
+    fn quiet(&self) {
         let until = Instant::now() + PATIENCE;
         let mut frame = hold(&self.frame);
         while let Some(left) = frame.map(|since| until.min(since + PATIENCE).saturating_duration_since(Instant::now())).filter(|l| !l.is_zero()) {
             frame = self.over.wait_timeout(frame, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-        drop(frame);
-        f()
+    }
+}
+
+/// Comandos prontos à espera de envio. Enquanto a thread de desenho espera a tela, a wgpu segura a trava
+/// dos envios até o vsync: um por vez, sairia uma imagem por quadro. Os que se juntam na espera vão num só.
+#[derive(Default)]
+pub(crate) struct Outbox {
+    ready: Mutex<Vec<wgpu::CommandBuffer>>,
+    sending: Mutex<()>,
+}
+
+impl Outbox {
+    /// Volta com `commands` já enviado, por esta thread ou por outra. Nunca na thread de desenho.
+    pub(crate) fn send(&self, queue: &wgpu::Queue, commands: wgpu::CommandBuffer) {
+        hold(&self.ready).push(commands);
+        let _one = hold(&self.sending);
+        if hold(&self.ready).is_empty() {
+            return;
+        }
+        TURN.quiet();
+        let all = std::mem::take(&mut *hold(&self.ready));
+        queue.submit(all);
     }
 }
 

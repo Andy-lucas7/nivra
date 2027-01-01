@@ -461,12 +461,9 @@ impl ImageCache {
             }
         }
         let baker = Arc::clone(self.baker.get_or_insert_with(|| Arc::new(Baker::new(device))));
-        let (args, device, queue) = (args.to_string(), device.clone(), queue.clone());
+        let (args, up) = (args.to_string(), compositor.uploader(device));
         let (rx, owner) = enqueue(&self.completed, move || {
-            let mut recipe = recipe.lock().unwrap_or_else(|e| e.into_inner());
-            crate::turn::outside_frame(|| {
-                crate::trace::span("desenhar assada", || crate::gpu::survives(|| baker.bake(recipe.as_mut(), &args, source.as_ref(), &device, &queue)).flatten())
-            })
+            crate::gpu::survives(|| baker.bake(&recipe, &args, source.as_ref(), &up)).flatten()
         });
         self.baking.insert(key, Baking { rx, asked: self.tick, _owner: owner });
         None

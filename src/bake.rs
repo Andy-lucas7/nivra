@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 
-use crate::compositor::{Compositor2D, TextureId};
+use crate::compositor::{Compositor2D, TextureId, Uploader};
 use crate::images::Need;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -256,11 +256,18 @@ impl Baker {
         }
     }
 
-    /// Desenha a receita, em qualquer thread.
-    pub(crate) fn bake(&self, recipe: &mut dyn Recipe, args: &str, source: Option<&SourceImage>, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Baked> {
-        let mut run = self.run(device);
-        let (view, size) = recipe.draw(&mut run, args, source)?;
-        Some(run.finish(queue, view, size))
+    /// Desenha a receita, numa thread que não é a de desenho.
+    pub(crate) fn bake(&self, recipe: &Mutex<Box<dyn Recipe>>, args: &str, source: Option<&SourceImage>, up: &Uploader) -> Option<Baked> {
+        let (baked, commands, used) = crate::turn::outside_frame(|| {
+            crate::trace::span("desenhar assada", || {
+                let mut run = self.run(up.device());
+                // Solta antes do envio, que espera: outra da mesma família já pode ser desenhada.
+                let (view, size) = recipe.lock().unwrap_or_else(|e| e.into_inner()).draw(&mut run, args, source)?;
+                Some((Baked { view, size }, run.encoder.finish(), run.used))
+            })
+        })?;
+        up.send(commands, used);
+        Some(baked)
     }
 
     /// Captura de tela reduzida, desfocada e escurecida.

@@ -271,6 +271,7 @@ pub struct Compositor2D {
     next_version: u64,
     /// Gerador de mips (criado no 1º upload de imagem com mips).
     mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
+    outbox: Arc<crate::turn::Outbox>,
     queue: wgpu::Queue,
 }
 
@@ -303,6 +304,7 @@ pub struct Uploader {
     /// de um preparo derrubava a thread.
     queue: wgpu::Queue,
     mipgen: Arc<OnceLock<crate::mipgen::MipGenerator>>,
+    outbox: Arc<crate::turn::Outbox>,
 }
 
 /// Pixels já na memória que a GPU lê. Ver [`Uploader::pixels`] e [`Compositor2D::put_pixels`].
@@ -330,23 +332,18 @@ impl Uploader {
     /// Copia `rgba` (pré-multiplicado, `width`×`height`×4 bytes) para a memória que a GPU lê. `None` =
     /// tamanho errado ou GPU perdida.
     pub fn pixels(&self, width: u32, height: u32, rgba: &[u8]) -> Option<Pixels> {
-        let row = width as usize * 4;
-        if row == 0 || height == 0 || rgba.len() != row * height as usize {
-            return None;
-        }
-        crate::gpu::survives(|| self.stage(width, height, row, rgba))
+        let row = Self::row(width, height, rgba)?;
+        crate::gpu::survives(|| self.stage(width, height, row, |d| crate::turn::outside_frame(|| self.device.create_buffer(d)), rgba))
     }
 
-    fn stage(&self, width: u32, height: u32, row: usize, rgba: &[u8]) -> Pixels {
+    fn stage(&self, width: u32, height: u32, row: usize, create: impl FnOnce(&wgpu::BufferDescriptor<'_>) -> wgpu::Buffer, rgba: &[u8]) -> Pixels {
         // Cada linha da cópia começa num múltiplo de 256 bytes.
         let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let buffer = crate::turn::outside_frame(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nivra_c2d_image"),
-                size: (stride * height as usize) as u64,
-                usage: wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            })
+        let buffer = create(&wgpu::BufferDescriptor {
+            label: Some("nivra_c2d_image"),
+            size: (stride * height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
         });
         {
             let mut out = buffer.slice(..).get_mapped_range_mut();
@@ -358,25 +355,51 @@ impl Uploader {
         Pixels { buffer, stride: stride as u32, width, height }
     }
 
-    /// Imagem com mips. O envio também é feito aqui: ele espera o driver e solta memória, e isso custava
-    /// um quadro a quem desenha.
+    /// Imagem com mips, para uma thread que não desenha. O envio também é feito aqui: ele espera o driver
+    /// e solta memória, e isso custava um quadro a quem desenha.
     pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
         // A cópia dos pixels é na memória já mapeada, sem trava nenhuma: pode cair em cima de um quadro.
         let pixels = self.pixels(width, height, rgba)?;
-        crate::turn::outside_frame(|| crate::trace::span("enviar imagem", || self.send(pixels, width, height)))
+        let (texture, commands) = crate::turn::outside_frame(|| crate::trace::span("criar imagem", || self.record(&pixels)));
+        self.send(commands, pixels);
+        Some(ReadyTexture(texture))
     }
 
-    fn send(&self, pixels: Pixels, width: u32, height: u32) -> Option<ReadyTexture> {
+    /// Envia `commands` de uma thread que não desenha e solta `memory` quando a GPU acabar.
+    pub(crate) fn send(&self, commands: wgpu::CommandBuffer, memory: impl Send + 'static) {
+        crate::trace::span("enviar imagem", || self.outbox.send(&self.queue, commands));
+        crate::images::release_after(&self.queue, memory);
+    }
+
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// O mesmo na thread de desenho, sem esperar a vez de ninguém.
+    fn prepare_now(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
+        let row = Self::row(width, height, rgba)?;
+        let pixels = self.stage(width, height, row, |d| self.device.create_buffer(d), rgba);
+        let (texture, commands) = self.record(&pixels);
+        self.queue.submit([commands]);
+        crate::images::release_after(&self.queue, pixels);
+        Some(ReadyTexture(texture))
+    }
+
+    fn record(&self, pixels: &Pixels) -> (wgpu::Texture, wgpu::CommandBuffer) {
         let device = &self.device;
-        let mips = 32 - width.max(height).leading_zeros();
-        let texture = device.create_texture(&image_texture(width, height, mips));
+        let mips = 32 - pixels.width.max(pixels.height).leading_zeros();
+        let texture = device.create_texture(&image_texture(pixels.width, pixels.height, mips));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_image") });
         pixels.copy_to(&mut encoder, &texture);
         let mipgen = self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
         mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
-        self.queue.submit([encoder.finish()]);
-        crate::images::release_after(&self.queue, pixels);
-        Some(ReadyTexture(texture))
+        (texture, encoder.finish())
+    }
+
+    /// Bytes de uma linha. `None` = tamanho errado.
+    fn row(width: u32, height: u32, rgba: &[u8]) -> Option<usize> {
+        let row = width as usize * 4;
+        (row > 0 && height > 0 && rgba.len() == row * height as usize).then_some(row)
     }
 }
 
@@ -513,6 +536,7 @@ impl Compositor2D {
             free: Vec::new(),
             max_texture_dim: device.limits().max_texture_dimension_2d,
             mipgen: Arc::default(),
+            outbox: Arc::default(),
             queue: queue.clone(),
             next_version: 1,
         };
@@ -706,7 +730,7 @@ impl Compositor2D {
             return None;
         }
         if mipped {
-            let ready = self.uploader(device).prepare(width, height, premultiplied_rgba)?;
+            let ready = self.uploader(device).prepare_now(width, height, premultiplied_rgba)?;
             return Some(self.adopt(device, ready));
         }
         let texture = device.create_texture(&image_texture(width, height, 1));
@@ -721,7 +745,7 @@ impl Compositor2D {
 
     /// O que uma thread precisa para deixar uma imagem pronta para a GPU.
     pub fn uploader(&self, device: &wgpu::Device) -> Uploader {
-        Uploader { device: device.clone(), queue: self.queue.clone(), mipgen: Arc::clone(&self.mipgen) }
+        Uploader { device: device.clone(), queue: self.queue.clone(), mipgen: Arc::clone(&self.mipgen), outbox: Arc::clone(&self.outbox) }
     }
 
     /// Passa a usar uma imagem preparada por um [`Uploader`].
