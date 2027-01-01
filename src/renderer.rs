@@ -179,6 +179,7 @@ impl Renderer {
 
     /// Começa um quadro de `size` px. Tudo o que foi desenhado no anterior sai.
     pub fn begin(&mut self, size: (u32, u32)) {
+        crate::turn::frame_begins();
         let size = (size.0.max(1), size.1.max(1));
         self.ensure_targets(size);
         self.back.begin(size.0, size.1);
@@ -351,6 +352,12 @@ impl Renderer {
 
     /// Desenha o quadro fechado em `surface` e apresenta.
     pub fn present(&mut self, surface: &mut WindowSurface, clear: [f32; 4]) -> FrameStatus {
+        let status = self.show(surface, clear);
+        crate::turn::frame_ends();
+        status
+    }
+
+    fn show(&mut self, surface: &mut WindowSurface, clear: [f32; 4]) -> FrameStatus {
         self.frame_token = self.frame_token.wrapping_add(1);
         let Some(t) = &self.targets else { return FrameStatus::Retry };
         let gpu = StageGpu { device: self.gpu.device(), queue: self.gpu.queue(), frame_token: self.frame_token };
@@ -426,10 +433,13 @@ impl Renderer {
 
     /// Fecha e apresenta um canvas à parte (sem vidro).
     pub fn present_canvas(&mut self, canvas: &mut Canvas, surface: &mut WindowSurface, clear: [f32; 4]) -> FrameStatus {
+        crate::turn::frame_begins();
         self.flush_text();
         let (device, queue) = (self.gpu.device(), self.gpu.queue());
         canvas.flush(&self.compositor, device, queue);
-        surface.render_with(&self.gpu, |encoder, view| self.compositor.render(encoder, view, clear, canvas))
+        let status = surface.render_with(&self.gpu, |encoder, view| self.compositor.render(encoder, view, clear, canvas));
+        crate::turn::frame_ends();
+        status
     }
 
     /// Texturas no tamanho da janela (recriadas só quando ele muda).

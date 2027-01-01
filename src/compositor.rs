@@ -340,11 +340,13 @@ impl Uploader {
     fn stage(&self, width: u32, height: u32, row: usize, rgba: &[u8]) -> Pixels {
         // Cada linha da cópia começa num múltiplo de 256 bytes.
         let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nivra_c2d_image"),
-            size: (stride * height as usize) as u64,
-            usage: wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
+        let buffer = crate::turn::outside_frame(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nivra_c2d_image"),
+                size: (stride * height as usize) as u64,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
         });
         {
             let mut out = buffer.slice(..).get_mapped_range_mut();
@@ -359,15 +361,20 @@ impl Uploader {
     /// Imagem com mips. O envio também é feito aqui: ele espera o driver e solta memória, e isso custava
     /// um quadro a quem desenha.
     pub(crate) fn prepare(&self, width: u32, height: u32, rgba: &[u8]) -> Option<ReadyTexture> {
-        let device = &self.device;
+        // A cópia dos pixels é na memória já mapeada, sem trava nenhuma: pode cair em cima de um quadro.
         let pixels = self.pixels(width, height, rgba)?;
+        crate::turn::outside_frame(|| crate::trace::span("enviar imagem", || self.send(pixels, width, height)))
+    }
+
+    fn send(&self, pixels: Pixels, width: u32, height: u32) -> Option<ReadyTexture> {
+        let device = &self.device;
         let mips = 32 - width.max(height).leading_zeros();
         let texture = device.create_texture(&image_texture(width, height, mips));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nivra_c2d_image") });
         pixels.copy_to(&mut encoder, &texture);
         let mipgen = self.mipgen.get_or_init(|| crate::mipgen::MipGenerator::new(device));
         mipgen.generate(device, &mut encoder, &texture, wgpu::TextureFormat::Rgba8Unorm, mips);
-        crate::trace::span("enviar imagem", || self.queue.submit([encoder.finish()]));
+        self.queue.submit([encoder.finish()]);
         crate::images::release_after(&self.queue, pixels);
         Some(ReadyTexture(texture))
     }

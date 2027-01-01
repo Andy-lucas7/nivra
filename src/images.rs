@@ -276,7 +276,7 @@ pub(crate) fn release_after(queue: &wgpu::Queue, memory: impl Send + 'static) {
     queue.on_submitted_work_done(move || {
         pool().push(Job {
             run: Box::new(move || {
-                drop(memory);
+                crate::turn::outside_frame(|| drop(memory));
                 false
             }),
             waiter: None,
@@ -464,7 +464,9 @@ impl ImageCache {
         let (args, device, queue) = (args.to_string(), device.clone(), queue.clone());
         let (rx, owner) = enqueue(&self.completed, move || {
             let mut recipe = recipe.lock().unwrap_or_else(|e| e.into_inner());
-            crate::gpu::survives(|| baker.bake(recipe.as_mut(), &args, source.as_ref(), &device, &queue)).flatten()
+            crate::turn::outside_frame(|| {
+                crate::trace::span("desenhar assada", || crate::gpu::survives(|| baker.bake(recipe.as_mut(), &args, source.as_ref(), &device, &queue)).flatten())
+            })
         });
         self.baking.insert(key, Baking { rx, asked: self.tick, _owner: owner });
         None
