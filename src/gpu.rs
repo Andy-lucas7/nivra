@@ -108,7 +108,8 @@ pub struct GpuContext {
     uncaptured_error: Arc<AtomicBool>,
 }
 
-const BLOCK: u64 = 4 << 20;
+/// Com 4 MB sobram uns 6 MB a mais, mas a primeira abertura depois de dormir demora 5 ms a mais.
+const BLOCK: u64 = 8 << 20;
 /// Texturas e buffers ligados ao mesmo tempo (32 bytes cada).
 const MAX_BINDINGS: u32 = 32_768;
 
